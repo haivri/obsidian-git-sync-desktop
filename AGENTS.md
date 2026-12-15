@@ -2,10 +2,11 @@
 
 - Keep the canonical source identical to both installed vault copies.
 - Preserve the left-ribbon sync command and visible failure reporting.
-- Follow `SYNC_RULES.md`: anything that loses nothing syncs without a question;
-  a choice is asked only for a real clash of wording, a delete-versus-edit, or
-  a note that went back to an older version (Robert, 2026-11-26). Keep the
-  rules identical to VaultBridge's copy and change both together.
+- Follow `SYNC_RULES.md`: anything that loses nothing syncs without a question
+  (Robert, 2026-11-26). A true clash in a sync keeps both versions and reports
+  it afterwards (rule C; Robert, 2026-12-15); only the cases rule C lists, and
+  a note that went back to an older version, stop for a choice. Keep the rules
+  identical to VaultBridge's copy and change both together.
 - Recovery screens must use plain language, show both versions and their
   differences, provide an explicit merge preview, and name exactly what each
   action keeps or replaces. Keep destructive restoration separate, use large

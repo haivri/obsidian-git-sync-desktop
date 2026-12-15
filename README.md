@@ -97,8 +97,18 @@ on both devices combine automatically when they touch different lines, when one
 ticks a task and the other rewords it, when both add lines at the same place,
 and for Obsidian settings (key by key, newer value on a clash).
 
-**Your choice is needed** appears only when both devices reworded the same
-line, one deleted a note the other edited, or an attachment changed on both.
+When both devices truly clash, a sync keeps both versions and carries on
+(rule C). The same line reworded on each device leaves both lines in the note,
+the other device’s first. A note deleted on one device and edited on the other
+keeps the edit. An attachment changed on both keeps this computer’s file and
+saves the other beside it as `name (other device).ext`. One notice says **Kept
+both versions in N files**. **Review**, there and under **Your vault**, lists
+each file with one sentence on what happened and three choices: keep both, use
+this computer’s only, or use the other device’s only. A file edited since it
+was combined is left alone, and whatever a choice replaces is backed up first.
+
+**Your choice is needed** now appears only when a file was renamed two
+different ways, or when you start **Merge** yourself from the Git tools.
 One card names the note, says what happened, and shows the text before, on this
 computer and on the other device with the changed words marked. Choose **Keep
 this computer’s**, **Keep other device’s** or **Keep both**; the last choice

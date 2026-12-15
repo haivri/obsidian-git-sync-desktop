@@ -41,6 +41,7 @@ module.exports = class VaultGitSyncPlugin extends Plugin {
   async runAction(action, options = {}) {
     const result = await SyncEngine.prototype.runAction.call(this, action, options);
     if (this.app.workspace) this.announceAttention(options.automatic);
+    if (this.app.workspace && action === 'sync') this.announceKeptBoth();
     if (this.app.workspace && this.attention?.kind === 'conflicts' && !options.automatic && !this.reviewOpen) this.openConflictReview();
     if (this.app.workspace && this.attention?.kind === 'deletions' && !options.automatic && !this.reviewOpen) new DeletionReviewModal(this.app, this).open();
     return result;
@@ -61,6 +62,17 @@ module.exports = class VaultGitSyncPlugin extends Plugin {
     });
     this.attentionNotice = notice;
   }
+  // Never blocks anything: one quiet notice saying both versions were kept.
+  announceKeptBoth() {
+    const records = this.keptBoth || [], newest = Math.max(0, ...records.map(record => record.date || 0));
+    if (!records.length || newest <= (this.keptBothAnnounced || 0)) return;
+    this.keptBothAnnounced = newest;
+    const notice = new Notice(`${keptBothHeadline(records)}. Nothing was lost.`, 15000);
+    const host = notice.messageEl || notice.noticeEl;
+    const button = host?.createEl?.('button', { text: 'Review', cls: 'vault-sync-notice-button' });
+    button?.addEventListener('click', event => { event.stopPropagation(); notice.hide(); this.openKeptBoth(); });
+  }
+  openKeptBoth() { const modal = new KeptBothModal(this.app, this); modal.open(); return modal; }
   openConflictReview() { const modal = new ConflictReviewModal(this.app, this); modal.open(); return modal; }
   openReplacementReview(fingerprint) { const modal = new IncomingReplacementModal(this.app, this, fingerprint); modal.open(); return modal; }
   openSetup() { new SetupModal(this.app, this).open(); }
@@ -111,7 +123,7 @@ class SyncEngine {
   supported() { return ['darwin', 'win32', 'linux'].includes(process.platform); }
   openSetup() {}
   async runAction(action, options = {}) {
-    if (!['sync', 'commit', 'pull', 'merge', 'push', 'status', 'finish', 'force', 'inspect', 'prepare', 'connect', 'upload', 'review', 'resolve', 'recover', 'replacement-preview', 'whole-preview', 'approve-deletions', 'merge-protected', 'history', 'history-files', 'restore-history', 'recovery-notes', 'note-history', 'recovery-preview', 'restore-selection'].includes(action)) return false;
+    if (!['sync', 'commit', 'pull', 'merge', 'push', 'status', 'finish', 'force', 'inspect', 'prepare', 'connect', 'upload', 'review', 'resolve', 'recover', 'replacement-preview', 'whole-preview', 'approve-deletions', 'merge-protected', 'history', 'history-files', 'restore-history', 'recovery-notes', 'note-history', 'recovery-preview', 'restore-selection', 'settle-kept-both'].includes(action)) return false;
     if (action === 'force' && !['ours', 'theirs'].includes(options.preference)) return false;
     if (!this.supported()) {
       new Notice('Git Sync Desktop requires desktop Obsidian on macOS, Windows, or Linux.', 10000);
@@ -302,6 +314,7 @@ class SyncEngine {
         this.outcome = { kind: 'attention' };
       } });
       await safety.load();
+      this.keptBoth = safety.data.keptBoth || [];
       const statusFile = path.join(state, require('node:crypto').createHash('sha256').update(vaultPath).digest('hex') + '.json');
       this.statusFile = statusFile;
       try {
@@ -380,6 +393,18 @@ class SyncEngine {
         this.review = await safety.conflicts();
         this.outcome = { kind: this.review.length ? 'attention' : 'pending' };
         return done(this.review.length ? `${this.review.length} files still need your choice.` : 'Choices saved. Finish syncing to upload.');
+      }
+      if (action === 'settle-kept-both') {
+        const ids = options.id ? [options.id] : (safety.data.keptBoth || []).map(record => record.id);
+        let problem = null;
+        for (const id of ids) {
+          try { await safety.settleKeptBoth({ id, choice: options.choice }); } catch (error) { problem = error; }
+        }
+        this.keptBoth = safety.data.keptBoth || [];
+        if (problem) throw problem;
+        if (options.choice === 'both') { this.outcome = previousOutcome; this.report(previousFeedback); return true; }
+        this.outcome = { kind: 'pending' };
+        return done('Done. Sync when you’re ready to upload the change.');
       }
       if (action === 'replacement-preview') {
         this.replacementPreview = await safety.replacementPreview(options.fingerprint);
@@ -562,9 +587,11 @@ class SyncEngine {
         await safety.beginIntegration(incoming);
         try { await git('merge', '--no-edit', '--no-autostash', incoming); }
         catch (error) {
-          await safety.combineConflicts(error);
+          // A true clash keeps both versions and is mentioned afterwards.
+          await safety.combineConflicts(error, { keepBoth: true });
         }
         await safety.finishIntegration();
+        this.keptBoth = safety.data.keptBoth || [];
       }
       await git('lfs', 'pull', 'origin');
       await git('lfs', 'fsck', '--objects', 'HEAD');
@@ -949,6 +976,7 @@ function mergeNote(base, local, server) {
     const original = b.slice(start, end), left = variant('local'), right = variant('server');
     let result = scalar(JSON.stringify(original), JSON.stringify(left), JSON.stringify(right));
     result = result === null ? null : JSON.parse(result);
+    let partial = null;
     if (result === null && insertionOnly(original.join('\n'), left.join('\n')) && insertionOnly(original.join('\n'), right.join('\n'))) {
       if (insertionOnly(right.join('\n'), left.join('\n'))) result = left;
       else if (insertionOnly(left.join('\n'), right.join('\n'))) result = right;
@@ -974,6 +1002,7 @@ function mergeNote(base, local, server) {
         return parts.includes(null) ? null : parts.join('');
       });
       if (!combined.includes(null)) result = combined;
+      else partial = combined;
     }
     // Line endings and trailing spaces are not edits.
     if (result === null) {
@@ -983,11 +1012,55 @@ function mergeNote(base, local, server) {
     // Both devices added different lines at the same place: keep everything,
     // the other device's lines first.
     if (result === null && !original.length) result = containsLines(left, right) ? left : containsLines(right, left) ? right : [...right, ...left];
-    add({ base: original, local: left, server: right, result, conflict: result === null });
+    add({ base: original, local: left, server: right, result, conflict: result === null, partial: result === null ? partial : null });
     cursor = end;
   }
   if (cursor < b.length) add({ result: b.slice(cursor), conflict: false });
   return { blocks, clean: blocks.every(block => !block.conflict) };
+}
+// SYNC_RULES.md rule C: a true clash keeps both wordings, the other device's
+// first. Where a passage has the same number of lines on every side, only the
+// lines that really clash are doubled.
+function keepBothPassage(block) {
+  if (block.partial) return block.partial.flatMap((line, i) => line === null ? [block.server[i], block.local[i]] : [line]);
+  return [...block.server, ...block.local];
+}
+function mergeKeepingBoth(merge) {
+  let keptBoth = 0;
+  const lines = merge.blocks.flatMap(block => {
+    if (!block.conflict) return block.result;
+    keptBoth++; return keepBothPassage(block);
+  });
+  return { text: lines.join('\n'), keptBoth };
+}
+// Both devices created the note: shared lines once, differing lines from both.
+function createdKeepingBoth(local, server) {
+  const lines = recoveryBlocks(local, server).flatMap(block => block.shared ? block.current : [...block.historical, ...block.current]);
+  return { text: lines.join('\n'), keptBoth: 1 };
+}
+// "Photo.png" becomes "Photo (other device).png", then "(other device 2)".
+function otherDevicePath(name, taken) {
+  const slash = name.lastIndexOf('/'), folder = slash < 0 ? '' : name.slice(0, slash + 1), file = name.slice(slash + 1);
+  const dot = file.lastIndexOf('.'), stem = dot > 0 ? file.slice(0, dot) : file, ext = dot > 0 ? file.slice(dot) : '';
+  for (let attempt = 1; ; attempt++) {
+    const candidate = `${folder}${stem} (other device${attempt === 1 ? '' : ` ${attempt}`})${ext}`;
+    if (!taken(candidate)) return candidate;
+  }
+}
+function keptBothHeadline(records) {
+  const count = new Set(records.map(record => record.path)).size;
+  return count === 1 ? 'Kept both versions in 1 file' : `Kept both versions in ${count} files`;
+}
+function keptBothSummary(record) {
+  const other = record.otherPath ? record.otherPath.split('/').pop() : 'a second file';
+  if (record.kind === 'lines') return record.passages === 1
+    ? 'The same passage was changed on both devices. Both wordings are in the note, the other device’s first.'
+    : `${record.passages} passages were changed on both devices. Both wordings are in the note, the other device’s first.`;
+  if (record.kind === 'created') return 'Both devices created this note with different text. The note now holds both.';
+  if (record.kind === 'editedOverDelete') return record.deletedHere
+    ? 'You deleted this note on this computer, and the other device edited it. The edited note was kept.'
+    : 'The other device deleted this note, and you edited it on this computer. Your edited note was kept.';
+  return `This file changed on both devices. This computer’s version is in place; the other device’s is saved beside it as “${other}”.`;
 }
 function renderMerge(merge, choices = {}) {
   return merge.blocks.flatMap(block => {
@@ -1312,13 +1385,28 @@ class SyncSafety {
     this.data.incoming = (this.data.incoming || []).filter(entry => entry.path !== options.path);
     this.data.approved = null; this.data.approval = null; await this.save();
   }
-  async combineConflicts(error) {
+  // `keepBoth` is how a sync combines: a true clash keeps both versions and
+  // says so afterwards (rule C). A merge started by hand still asks.
+  async combineConflicts(error, { keepBoth = false } = {}) {
     const entries = await this.conflicts();
     if (!entries.length) throw error;
     for (const entry of entries) if (entry.merge?.clean) {
       await this.resolve({ path: entry.path, choice: 'merged', fingerprint: entry.fingerprint });
     }
     let remaining = await this.conflicts();
+    if (keepBoth && remaining.length) {
+      const kept = [];
+      for (const entry of remaining) {
+        // A file that cannot be settled here is left for a choice below.
+        try { const record = await this.keepBoth(entry); if (record) kept.push(record); } catch { /* asks */ }
+      }
+      if (kept.length) {
+        const stamp = { phoneCommit: this.data.pending?.before || null, otherCommit: this.data.pending?.remote || null, date: Date.now() };
+        this.data.keptBoth = [...(this.data.keptBoth || []), ...kept.map(record => ({ id: require('node:crypto').randomUUID(), ...record, ...stamp }))];
+        await this.save();
+      }
+      remaining = await this.conflicts();
+    }
     if (remaining.length) {
       // Never leave Git's conflict markers in a note. Until a choice is made
       // the note shows this computer's text; both versions stay in the index.
@@ -1329,6 +1417,83 @@ class SyncSafety {
     }
     if (await this.git('diff', '--name-only')) throw new Error('Files changed during the combine. Review them before finishing.');
     await this.git('commit', '--no-edit');
+  }
+  async workingHash(name) {
+    try { return require('node:crypto').createHash('sha256').update(await this.fs.readFile(await this.safePath(name))).digest('hex'); }
+    catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+  }
+  // Settles one true clash without a question. Returns what to mention
+  // afterwards, or null for a file renamed two ways, which still asks.
+  async keepBoth(entry) {
+    const { '1': base, '2': local, '3': server } = entry.sides;
+    if (Object.values(entry.sides).some(side => side.mode !== '100644' && side.mode !== '100755')) return null;
+    if (!local || !server) {
+      // One device deleted it, the other edited it: the edit stays.
+      if (!base || (!local && !server)) return null;
+      await this.resolve({ path: entry.path, choice: local ? 'phone' : 'server', fingerprint: entry.fingerprint });
+      return { path: entry.path, kind: 'editedOverDelete', deletedHere: !local };
+    }
+    if (entry.merge && !entry.merge.clean) {
+      const combined = entry.created ? createdKeepingBoth(local.text, server.text) : mergeKeepingBoth(entry.merge);
+      const choices = Object.fromEntries(entry.merge.blocks.filter(block => block.conflict).map(block => [block.id, 'both']));
+      await this.resolve({ path: entry.path, choice: 'merged', fingerprint: entry.fingerprint, choices, content: combined.text });
+      return { path: entry.path, kind: entry.created ? 'created' : 'lines', passages: combined.keptBoth, combined: await this.workingHash(entry.path) };
+    }
+    if (entry.merge) return null;
+    // Nothing can combine these. This computer's file stays where it is and
+    // the other device's is saved beside it. Attachments are their small
+    // saved pointers here; the attachment download that follows every sync
+    // puts the real files in place.
+    const taken = new Set((await this.gitBytes('ls-files', '-z')).toString().split('\0'));
+    let otherPath;
+    for (;;) {
+      otherPath = otherDevicePath(entry.path, name => taken.has(name));
+      try { await this.fs.lstat(await this.safePath(otherPath)); taken.add(otherPath); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; break; }
+    }
+    await this.fs.writeFile(await this.safePath(otherPath), await this.gitBytes('cat-file', 'blob', server.oid), { flag: 'wx' });
+    await this.git('add', '--', otherPath);
+    await this.resolve({ path: entry.path, choice: 'phone', fingerprint: (await this.conflicts()).find(x => x.path === entry.path)?.fingerprint });
+    return { path: entry.path, kind: 'file', otherPath };
+  }
+  // Acts on one kept-both file. Keeping both only forgets the reminder.
+  // Choosing one device's version changes the file only while it is still
+  // exactly as it was combined; whatever is replaced is backed up first.
+  async settleKeptBoth({ id, choice }) {
+    const records = this.data.keptBoth || [], record = records.find(x => x.id === id);
+    if (!record) return;
+    if (!['both', 'phone', 'other'].includes(choice)) throw new Error('Choose what to keep first.');
+    const forget = async touched => {
+      this.data.keptBoth = records.filter(x => x.id !== id);
+      if (touched.length) this.data.incoming = (this.data.incoming || []).filter(entry => !touched.includes(entry.path));
+      await this.save();
+    };
+    if (choice === 'both') return forget([]);
+    if (this.data.pending || (await this.conflicts()).length) throw new Error('Finish the current combine first.');
+    const edited = () => new Error('This file has changed since it was combined, so it was left as it is. Edit it directly to keep the wording you want.');
+    const file = await this.safePath(record.path), touched = [record.path];
+    try {
+      if (record.kind === 'lines' || record.kind === 'created') {
+        if (!record.combined || await this.workingHash(record.path) !== record.combined) throw edited();
+        const bytes = await this.gitBytes('cat-file', 'blob', `${choice === 'phone' ? record.phoneCommit : record.otherCommit}:${record.path}`);
+        await this.backupFile(record.path); await this.fs.writeFile(file, bytes);
+      } else if (record.kind === 'editedOverDelete') {
+        // The device that deleted it wanted it gone; the other wanted the edit.
+        if ((choice === 'phone') === !!record.deletedHere) {
+          const kept = await this.gitBytes('cat-file', 'blob', `${record.deletedHere ? record.otherCommit : record.phoneCommit}:${record.path}`);
+          if (await this.workingHash(record.path) !== require('node:crypto').createHash('sha256').update(kept).digest('hex')) throw edited();
+          await this.backupFile(record.path); await this.fs.unlink(file);
+        }
+      } else if (record.otherPath && await this.workingHash(record.otherPath) !== null) {
+        const other = await this.safePath(record.otherPath); touched.push(record.otherPath);
+        await this.backupFile(record.otherPath);
+        if (choice === 'phone') await this.fs.unlink(other);
+        else { await this.backupFile(record.path); await this.fs.rename(other, file); }
+      }
+    } catch (error) { await forget([]); throw error; }
+    // The person chose this: it is their own edit now, not a received file
+    // going back or disappearing.
+    await forget(touched);
   }
   async conflicts() {
     const records = (await this.gitBytes('ls-files', '-u', '-z')).toString().split('\0').filter(Boolean);
@@ -1363,6 +1528,7 @@ class SyncSafety {
             ? mergeNote(entry.sides['1'].text, entry.sides['2'].text, entry.sides['3'].text)
             : fuller ? { clean: true, blocks: [{ id: 0, conflict: false, result: fuller }] }
             : { clean: false, blocks: [{ id: 0, conflict: true, base: [], local, server }] };
+          entry.created = !entry.sides['1'];
         } catch { entry.mergeUnavailable = 'This comparison is too large. Compare the full copies and combine them manually.'; }
       } else if (/^\.obsidian\/.*\.json$/i.test(entry.path) && ['2', '3'].every(stage => entry.sides[stage] && !entry.sides[stage].binary) &&
         Object.values(entry.sides).every(side => side.mode === '100644' || side.mode === '100755')) {
@@ -1653,6 +1819,35 @@ class IncomingReplacementModal extends Modal {
   }
 }
 
+// The files where both devices' versions were kept instead of asking. A list
+// to look through when convenient; closing it changes nothing.
+class KeptBothModal extends Modal {
+  constructor(app, plugin) { super(app); this.plugin = plugin; }
+  onOpen() { this.render(); }
+  render(problem) {
+    const records = this.plugin.keptBoth || [], root = this.contentEl; root.empty();
+    this.setTitle(records.length ? keptBothHeadline(records) : 'Nothing left to review');
+    root.createEl('p', { text: 'Both devices changed the same thing, so both versions were kept and syncing carried on. Every earlier version is also in Recover previous work.' });
+    if (problem) root.createEl('p', { text: problem, attr: { role: 'status', 'aria-live': 'polite' } });
+    const choose = (record, choice) => async () => {
+      const ok = await this.plugin.runAction('settle-kept-both', { id: record.id, choice, automatic: true });
+      this.render(ok ? null : this.plugin.feedback);
+    };
+    for (const record of records) {
+      const name = record.path.split('/').pop().replace(/\.md$/i, '');
+      const row = new Setting(root).setName(name).setDesc(keptBothSummary(record));
+      if (record.kind === 'editedOverDelete') {
+        row.addButton(b => b.setButtonText('Keep the note').onClick(choose(record, 'both')));
+        row.addButton(b => b.setButtonText('Delete it after all').setWarning().onClick(choose(record, record.deletedHere ? 'phone' : 'other')));
+      } else {
+        row.addButton(b => b.setButtonText('Keep both').onClick(choose(record, 'both')));
+        row.addButton(b => b.setButtonText('Use this computer’s only').onClick(choose(record, 'phone')));
+        row.addButton(b => b.setButtonText('Use the other device’s only').onClick(choose(record, 'other')));
+      }
+    }
+    new Setting(root).addButton(b => b.setButtonText('Done').setCta().onClick(() => this.close()));
+  }
+}
 class SyncHomeModal extends Modal {
   constructor(app, plugin) { super(app); this.plugin = plugin; }
   onOpen() {
@@ -1662,6 +1857,12 @@ class SyncHomeModal extends Modal {
     const update = () => { status.textContent = this.plugin.feedback; times.textContent = savedTimes(this.plugin); };
     this.plugin.listeners.add(update); this.cleanup = () => this.plugin.listeners.delete(update);
     new Setting(this.contentEl).addButton(b => b.setButtonText((this.plugin.attention || this.plugin.outcome?.kind === 'attention') ? 'Review and continue' : 'Sync now').setCta().onClick(async () => { this.close(); await this.plugin.syncVault(); }));
+    if (this.plugin.keptBoth?.length) {
+      new Setting(this.contentEl).setName(keptBothHeadline(this.plugin.keptBoth))
+        .setDesc('Both devices changed the same thing, so both were kept. Nothing was lost.')
+        .addButton(b => b.setButtonText('Review').onClick(() => { this.close(); this.plugin.openKeptBoth(); }))
+        .addButton(b => b.setButtonText('Dismiss').onClick(async () => { this.close(); await this.plugin.runAction('settle-kept-both', { choice: 'both', automatic: true }); }));
+    }
     new Setting(this.contentEl).addButton(b => b.setButtonText('Recover previous work').onClick(() => { this.close(); new HistoryRecoveryModal(this.app, this.plugin).open(); }));
     const details = this.contentEl.createEl('details'); details.createEl('summary', { text: 'Git tools and details' });
     this.toolsCleanup = renderTools(details.createDiv(), this.plugin);
@@ -1804,5 +2005,11 @@ module.exports.noteLoss = noteLoss;
 module.exports.mergeSettings = mergeSettings;
 module.exports.mergeNote = mergeNote;
 module.exports.renderMerge = renderMerge;
+module.exports.mergeKeepingBoth = mergeKeepingBoth;
+module.exports.createdKeepingBoth = createdKeepingBoth;
+module.exports.otherDevicePath = otherDevicePath;
+module.exports.keptBothHeadline = keptBothHeadline;
+module.exports.keptBothSummary = keptBothSummary;
+module.exports.KeptBothModal = KeptBothModal;
 
 module.exports.renderProtectedMerge = renderProtectedMerge;

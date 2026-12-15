@@ -216,32 +216,115 @@ test('whole-file replacement previews newer content and rejects a stale confirma
   assert.ok(fs.readFileSync(path.join(f.vault, 'today.md'), 'utf8').includes('later'));
 });
 
-for (const kind of ['add/add', 'modify/delete']) test(`${kind}: preserves ambiguity for explicit review`, async t => {
+for (const kind of ['add/add', 'modify/delete']) test(`rule C, ${kind}: a sync keeps both without a question and says so afterwards`, async t => {
   const f = fixture(t), peer = makePeer(f);
+  const name = kind === 'add/add' ? 'new.md' : 'note.md';
   if (kind === 'add/add') {
-    fs.writeFileSync(path.join(peer, 'new.md'), '- [ ] server task\n');
-    fs.writeFileSync(path.join(f.vault, 'new.md'), '- [x] local task\n');
+    fs.writeFileSync(path.join(peer, 'new.md'), '# List\n- [ ] server task\n');
+    fs.writeFileSync(path.join(f.vault, 'new.md'), '# List\n- [x] local task\n');
   } else {
     f.git(peer, 'rm', 'note.md');
     fs.writeFileSync(path.join(f.vault, 'note.md'), 'original\nLocal journal\n');
   }
   f.git(peer, 'add', '.'); f.git(peer, 'commit', '-m', 'Server change'); f.git(peer, 'push');
   const { instance } = load({ home: f.dir, vault: f.vault });
+  assert.equal(await instance.syncVault(), true, instance.feedback);
+  assert.equal(instance.attention, null);
+  assert.equal(f.git(f.remote, 'show', `main:${name}`), kind === 'add/add' ? '# List\n- [ ] server task\n- [x] local task' : 'original\nLocal journal');
+  assert.equal(instance.keptBoth.length, 1);
+  const record = instance.keptBoth[0];
+  assert.equal(record.path, name);
+  assert.equal(record.kind, kind === 'add/add' ? 'created' : 'editedOverDelete');
+  if (kind === 'modify/delete') assert.equal(record.deletedHere, false);
+  // Looking is optional; choosing afterwards is one step and is uploaded by the next sync.
+  assert.equal(await instance.runAction('settle-kept-both', { id: record.id, choice: 'other' }), true, instance.feedback);
+  assert.equal(instance.keptBoth.length, 0);
+  if (kind === 'add/add') assert.equal(fs.readFileSync(path.join(f.vault, name), 'utf8'), '# List\n- [ ] server task\n');
+  else assert.equal(fs.existsSync(path.join(f.vault, name)), false);
+  assert.equal(await instance.syncVault(), true, instance.feedback);
+  if (kind === 'add/add') assert.equal(f.git(f.remote, 'show', `main:${name}`), '# List\n- [ ] server task');
+  else assert.throws(() => f.git(f.remote, 'show', `main:${name}`));
+});
+
+test('rule C: note text keeps both wordings exactly as the iPhone does', () => {
+  const { api } = load();
+  for (const [base, local, server, expected] of [
+    ['old wording\n', 'phone wording\n', 'server wording\n', 'server wording\nphone wording\n'],
+    // Only the clashing line of a passage is doubled.
+    ['a\nb\nc\n', 'a1\nb\nc1\n', 'a2\nb\nc\n', 'a2\na1\nb\nc1\n'],
+    // A passage rewritten to different lengths keeps each whole.
+    ['top\nold\nend\n', 'top\np1\np2\nend\n', 'top\ns1\ns2\ns3\nend\n', 'top\ns1\ns2\ns3\np1\np2\nend\n'],
+    // One device deleted the lines the other reworded: the rewording stays.
+    ['top\nold\nend\n', 'top\nend\n', 'top\nnew\nend\n', 'top\nnew\nend\n'],
+    // A clash beside a safe change: the safe one combines, the clash is doubled.
+    ['# T\n- [ ] Stretch\n- [ ] Walk\n', '# T\n- [x] Stretch for 10 minutes\n- [ ] Walk\n', '# T\n- [ ] Stretch for 20 minutes\n- [x] Walk\n',
+      '# T\n- [ ] Stretch for 20 minutes\n- [x] Stretch for 10 minutes\n- [x] Walk\n'],
+  ]) {
+    const merge = api.mergeNote(base, local, server);
+    assert.equal(merge.clean, false, JSON.stringify({ base, local, server }));
+    assert.equal(JSON.stringify(api.mergeKeepingBoth(merge)), JSON.stringify({ text: expected, keptBoth: 1 }));
+  }
+  assert.equal(JSON.stringify(api.createdKeepingBoth('a\nphone\n', 'a\nserver\n')), JSON.stringify({ text: 'a\nserver\nphone\n', keptBoth: 1 }));
+  assert.equal(api.otherDevicePath('Docs/Scan.pdf', () => false), 'Docs/Scan (other device).pdf');
+  assert.equal(api.otherDevicePath('Notes', name => name === 'Notes (other device)'), 'Notes (other device 2)');
+  assert.equal(api.keptBothHeadline([{ path: 'a.md' }]), 'Kept both versions in 1 file');
+  assert.equal(api.keptBothHeadline([{ path: 'a.md' }, { path: 'a.md' }, { path: 'b.png' }]), 'Kept both versions in 2 files');
+});
+
+test('rule C: an attachment changed on both devices keeps both real files', async t => {
+  const f = fixture(t), peer = makePeer(f);
+  f.git(f.vault, 'lfs', 'install', '--local'); f.git(f.vault, 'lfs', 'track', '*.bin');
+  fs.writeFileSync(path.join(f.vault, 'scan.bin'), Buffer.alloc(4096, 1));
+  const { instance, notices } = load({ home: f.dir, vault: f.vault });
+  assert.equal(await instance.syncVault(), true, notices.join('\n'));
+  f.git(peer, 'lfs', 'install', '--local'); f.git(peer, 'pull');
+  const theirs = Buffer.alloc(5000, 3), mine = Buffer.alloc(6000, 2);
+  fs.writeFileSync(path.join(peer, 'scan.bin'), theirs);
+  f.git(peer, 'add', '.'); f.git(peer, 'commit', '-m', 'Peer scan'); f.git(peer, 'push');
+  fs.writeFileSync(path.join(f.vault, 'scan.bin'), mine);
+  assert.equal(await instance.syncVault(), true, instance.feedback);
+  assert.equal(instance.attention, null);
+  assert.deepEqual(fs.readFileSync(path.join(f.vault, 'scan.bin')), mine);
+  assert.deepEqual(fs.readFileSync(path.join(f.vault, 'scan (other device).bin')), theirs);
+  assert.equal(JSON.stringify(instance.keptBoth.map(x => [x.path, x.kind, x.otherPath])), JSON.stringify([['scan.bin', 'file', 'scan (other device).bin']]));
+  f.git(peer, 'pull');
+  assert.deepEqual(fs.readFileSync(path.join(peer, 'scan.bin')), mine);
+  assert.deepEqual(fs.readFileSync(path.join(peer, 'scan (other device).bin')), theirs);
+  // Using the other device's only puts it in place; the replaced file is backed up, not lost.
+  assert.equal(await instance.runAction('settle-kept-both', { id: instance.keptBoth[0].id, choice: 'other' }), true, instance.feedback);
+  assert.deepEqual(fs.readFileSync(path.join(f.vault, 'scan.bin')), theirs);
+  assert.equal(fs.existsSync(path.join(f.vault, 'scan (other device).bin')), false);
+  assert.equal(await instance.syncVault(), true, instance.feedback);
+  assert.equal(instance.attention, null);
+});
+
+test('rule C: a file renamed two different ways still asks', async t => {
+  const f = fixture(t), peer = makePeer(f);
+  const body = Array.from({ length: 12 }, (_, i) => `line ${i}`).join('\n') + '\n';
+  fs.writeFileSync(path.join(f.vault, 'draft.md'), body);
+  const { instance } = load({ home: f.dir, vault: f.vault });
+  assert.equal(await instance.syncVault(), true, instance.feedback);
+  f.git(peer, 'pull'); f.git(peer, 'mv', 'draft.md', 'server-name.md'); f.git(peer, 'commit', '-m', 'Peer rename'); f.git(peer, 'push');
+  const server = f.git(f.remote, 'rev-parse', 'main');
+  fs.renameSync(path.join(f.vault, 'draft.md'), path.join(f.vault, 'computer-name.md'));
   assert.equal(await instance.syncVault(), false);
   assert.equal(instance.attention.kind, 'conflicts');
-  assert.equal(await instance.runAction('review'), true);
-  const entry = instance.review[0];
-  if (kind === 'add/add') {
-    assert.equal(entry.merge.clean, false);
-    assert.equal(await instance.runAction('resolve', { path: entry.path, fingerprint: entry.fingerprint, choice: 'merged', choices: { 0: 'both' } }), true, instance.feedback);
-  } else {
-    assert.equal(entry.merge, undefined);
-    assert.equal(await instance.runAction('resolve', { path: entry.path, fingerprint: entry.fingerprint, choice: 'phone' }), true, instance.feedback);
-  }
+  assert.equal((instance.keptBoth || []).length, 0);
+  assert.equal(f.git(f.remote, 'rev-parse', 'main'), server);
+});
+
+test('rule C: a note edited after it was combined is left alone when one version is chosen', async t => {
+  const f = fixture(t), peer = makePeer(f);
+  fs.writeFileSync(path.join(peer, 'note.md'), 'server\n'); f.git(peer, 'add', '.'); f.git(peer, 'commit', '-m', 'Server'); f.git(peer, 'push');
+  fs.writeFileSync(path.join(f.vault, 'note.md'), 'computer\n');
+  const { instance } = load({ home: f.dir, vault: f.vault });
   assert.equal(await instance.syncVault(), true, instance.feedback);
-  const result = f.git(f.remote, 'show', `main:${entry.path}`);
-  assert.ok(result.includes(kind === 'add/add' ? 'local task' : 'Local journal'));
-  if (kind === 'add/add') assert.ok(result.includes('server task'));
+  assert.equal(fs.readFileSync(path.join(f.vault, 'note.md'), 'utf8'), 'server\ncomputer\n');
+  fs.writeFileSync(path.join(f.vault, 'note.md'), 'server\ncomputer\nnewer thought\n');
+  assert.equal(await instance.runAction('settle-kept-both', { id: instance.keptBoth[0].id, choice: 'phone' }), false);
+  assert.match(instance.feedback, /has changed since it was combined/);
+  assert.equal(fs.readFileSync(path.join(f.vault, 'note.md'), 'utf8'), 'server\ncomputer\nnewer thought\n');
+  assert.equal(instance.keptBoth.length, 0);
 });
 
 test('historical replacement rejects an edited file and retains binary whole-file recovery', async t => {
@@ -262,7 +345,7 @@ test('historical replacement rejects an edited file and retains binary whole-fil
   assert.deepEqual(fs.readFileSync(path.join(f.vault, 'binary.dat')), Buffer.from([0, 1, 2]));
 });
 
-test('settings changed on both devices combine silently; a wording clash leaves no conflict markers in the note', async t => {
+test('settings changed on both devices combine silently; a wording clash keeps both wordings and can be undone', async t => {
   const f = fixture(t), peer = makePeer(f);
   fs.mkdirSync(path.join(peer, '.obsidian'), { recursive: true });
   fs.writeFileSync(path.join(peer, '.obsidian', 'app.json'), '{\n  "fontSize": 16,\n  "theme": "dark"\n}\n');
@@ -280,13 +363,16 @@ test('settings changed on both devices combine silently; a wording clash leaves 
   fs.writeFileSync(path.join(peer, 'plan.md'), '# Plan\nMeet at 4pm\n');
   f.git(peer, 'add', '.'); f.git(peer, 'commit', '-m', 'Peer plan'); f.git(peer, 'push');
   fs.writeFileSync(path.join(f.vault, 'plan.md'), '# Plan\nMeet at 5pm\n');
-  assert.equal(await instance.syncVault(), false);
-  assert.equal(instance.attention.kind, 'conflicts');
-  assert.equal(fs.readFileSync(path.join(f.vault, 'plan.md'), 'utf8'), '# Plan\nMeet at 5pm\n');
-  assert.equal(await instance.runAction('review'), true, instance.feedback);
-  const entry = instance.review[0];
-  assert.equal(await instance.runAction('resolve', { path: entry.path, fingerprint: entry.fingerprint, choice: 'merged', choices: { [entry.merge.blocks.find(b => b.conflict).id]: 'server' } }), true, instance.feedback);
+  // Rule C: both wordings are kept, the other device's first, and the sync finishes.
   assert.equal(await instance.syncVault(), true, instance.feedback);
+  assert.equal(instance.attention, null);
+  assert.equal(fs.readFileSync(path.join(f.vault, 'plan.md'), 'utf8'), '# Plan\nMeet at 4pm\nMeet at 5pm\n');
+  assert.equal(f.git(f.remote, 'show', 'main:plan.md'), '# Plan\nMeet at 4pm\nMeet at 5pm');
+  assert.equal(JSON.stringify(instance.keptBoth.map(x => [x.path, x.kind, x.passages])), JSON.stringify([['plan.md', 'lines', 1]]));
+  assert.equal(await instance.runAction('settle-kept-both', { id: instance.keptBoth[0].id, choice: 'other' }), true, instance.feedback);
+  assert.equal(fs.readFileSync(path.join(f.vault, 'plan.md'), 'utf8'), '# Plan\nMeet at 4pm\n');
+  assert.equal(await instance.syncVault(), true, instance.feedback);
+  assert.equal(instance.attention, null);
   assert.equal(f.git(f.remote, 'show', 'main:plan.md'), '# Plan\nMeet at 4pm');
 });
 
@@ -317,7 +403,7 @@ function load({ home, vault, platform = process.platform, mobile = false, execut
     addText(fn) { fn({ setValue() { return this; }, onChange() { return this; } }); return this; }
     addToggle(fn) { fn({ setValue() { return this; }, onChange() { return this; } }); return this; }
     addButton(fn) {
-      const button = { setButtonText(text) { this.text = text; return this; }, setCta() { return this; },
+      const button = { setButtonText(text) { this.text = text; return this; }, setCta() { return this; }, setWarning() { return this; },
         onClick(callback) { this.callback = callback; return this; }, setDisabled(disabled) { this.disabled = disabled; return this; } };
       buttons.push(button); fn(button); return this;
     }
@@ -427,7 +513,7 @@ test('another sync lock is preserved', async (t) => {
   assert.ok(fs.existsSync(lock));
 });
 
-test('merge conflict remains unresolved and is never pushed', async (t) => {
+test('a clash in a merge started by hand remains unresolved and is never pushed', async (t) => {
   const { dir, vault, remote, git } = fixture(t);
   const peer = path.join(dir, 'peer');
   git(dir, 'clone', remote, peer);
@@ -437,7 +523,7 @@ test('merge conflict remains unresolved and is never pushed', async (t) => {
   const serverHead = git(remote, 'rev-parse', 'main');
   fs.writeFileSync(path.join(vault, 'note.md'), 'desktop\n');
   const { instance } = load({ home: dir, vault });
-  assert.equal(await instance.syncVault(), false);
+  assert.equal(await instance.runAction('merge'), false);
   assert.equal(git(remote, 'rev-parse', 'main'), serverHead);
   assert.equal(git(vault, 'diff', '--name-only', '--diff-filter=U'), 'note.md');
   assert.equal(await instance.syncVault(), false);
@@ -773,7 +859,7 @@ test('guided settings choice preserves incoming notes through finish and a secon
   f.git(peer, 'add', '.'); f.git(peer, 'commit', '-m', 'Server'); f.git(peer, 'push');
   fs.writeFileSync(path.join(f.vault, 'note.md'), 'phone\n');
   const { instance } = load({ home: f.dir, vault: f.vault });
-  assert.equal(await instance.syncVault(), false);
+  assert.equal(await instance.runAction('merge'), false);
   assert.equal(instance.attention.kind, 'conflicts');
   assert.equal(await instance.runAction('review'), true);
   const entry = instance.review[0];
@@ -790,7 +876,7 @@ test('review refuses a stale choice when an editor changes a conflicting file', 
   fs.writeFileSync(path.join(peer, 'note.md'), 'server\n'); f.git(peer, 'add', '.'); f.git(peer, 'commit', '-m', 'Server'); f.git(peer, 'push');
   fs.writeFileSync(path.join(f.vault, 'note.md'), 'phone\n');
   const { instance } = load({ home: f.dir, vault: f.vault });
-  await instance.syncVault(); await instance.runAction('review'); const entry = instance.review[0];
+  await instance.runAction('merge'); await instance.runAction('review'); const entry = instance.review[0];
   fs.writeFileSync(path.join(f.vault, 'note.md'), 'new work while reviewing\n');
   assert.equal(await instance.runAction('resolve', { path: entry.path, fingerprint: entry.fingerprint, choice: 'server' }), false);
   assert.equal(fs.readFileSync(path.join(f.vault, 'note.md'), 'utf8'), 'new work while reviewing\n');
@@ -1014,6 +1100,27 @@ test('unexpected-change review shows both versions and explicit actions before a
   assert.ok(buttons.some(b => b.text === 'Bring back the other device’s version…'));
   await buttons.find(b => b.text === 'Keep what’s on this computer').callback();
   assert.deepEqual(actions, ['replacement-preview', 'approve-deletions', 'sync']);
+});
+
+test('kept-both review names each file, says what happened, and every button is one explicit choice', async () => {
+  const { api, buttons } = load(); const actions = [];
+  const plugin = { keptBoth: [
+    { id: 'a', path: 'Plans/Trip.md', kind: 'lines', passages: 1 },
+    { id: 'b', path: 'Old.md', kind: 'editedOverDelete', deletedHere: true },
+    { id: 'c', path: 'Scans/Scan.pdf', kind: 'file', otherPath: 'Scans/Scan (other device).pdf' },
+  ], feedback: '', async runAction(action, options) { actions.push([action, options.id, options.choice]); this.keptBoth = this.keptBoth.filter(x => x.id !== options.id); return true; } };
+  const modal = new api.KeptBothModal({}, plugin); modal.open();
+  const text = el => [el.textContent, ...el.children.flatMap(text)].join('\n');
+  assert.match(text(modal.contentEl), /both versions were kept and syncing carried on/);
+  assert.match(api.keptBothSummary(plugin.keptBoth[0]), /Both wordings are in the note, the other device’s first/);
+  assert.match(api.keptBothSummary(plugin.keptBoth[1]), /You deleted this note on this computer.*The edited note was kept/);
+  assert.match(api.keptBothSummary(plugin.keptBoth[2]), /saved beside it as “Scan \(other device\)\.pdf”/);
+  assert.deepEqual(buttons.map(b => b.text), ['Keep both', 'Use this computer’s only', 'Use the other device’s only',
+    'Keep the note', 'Delete it after all', 'Keep both', 'Use this computer’s only', 'Use the other device’s only', 'Done']);
+  // Deleting after all means siding with the device that deleted it.
+  await buttons.find(b => b.text === 'Delete it after all').callback();
+  await buttons.find(b => b.text === 'Use the other device’s only').callback();
+  assert.deepEqual(actions, [['settle-kept-both', 'b', 'phone'], ['settle-kept-both', 'a', 'other']]);
 });
 
 test('protected merge shows the exact final note and requires every passage choice', async () => {

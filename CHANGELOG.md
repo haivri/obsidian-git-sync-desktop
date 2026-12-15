@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.9.0
+
+- Keep both versions when a sync finds a true clash, instead of pausing for a choice: both wordings of a reworded line (the other device's first), the edited note when the other device deleted it, and both files when an attachment changed on both devices (the other saved beside it as `name (other device).ext`).
+- Show one notice afterwards, "Kept both versions in N files", with Review. Review lists each file with one sentence on what happened and lets you keep both, use this computer's only, or use the other device's only. A file edited since it was combined is left alone; whatever a choice replaces is backed up first.
+- Still ask when a file was renamed two different ways, and when Merge is started by hand from the Git tools.
+- Match VaultBridge 1.5.0, which follows the same rule C in SYNC_RULES.md.
+
 ## 1.8.0
 
 - Save ordinary edits to notes received from another device without a review, including rewording, deleting a few lines, moving tasks and renaming headings.
