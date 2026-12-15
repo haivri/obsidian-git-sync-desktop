@@ -41,7 +41,7 @@ module.exports = class VaultGitSyncPlugin extends Plugin {
   async runAction(action, options = {}) {
     const result = await SyncEngine.prototype.runAction.call(this, action, options);
     if (this.app.workspace) this.announceAttention(options.automatic);
-    if (this.app.workspace && action === 'sync') this.announceKeptBoth();
+    if (this.app.workspace && Array.isArray(this.keptBoth)) this.noteKeptBoth(keptBothCount(this.keptBoth), Math.max(0, ...this.keptBoth.map(record => record.date || 0)));
     if (this.app.workspace && this.attention?.kind === 'conflicts' && !options.automatic && !this.reviewOpen) this.openConflictReview();
     if (this.app.workspace && this.attention?.kind === 'deletions' && !options.automatic && !this.reviewOpen) new DeletionReviewModal(this.app, this).open();
     return result;
@@ -62,12 +62,17 @@ module.exports = class VaultGitSyncPlugin extends Plugin {
     });
     this.attentionNotice = notice;
   }
-  // Never blocks anything: one quiet notice saying both versions were kept.
-  announceKeptBoth() {
-    const records = this.keptBoth || [], newest = Math.max(0, ...records.map(record => record.date || 0));
-    if (!records.length || newest <= (this.keptBothAnnounced || 0)) return;
-    this.keptBothAnnounced = newest;
-    const notice = new Notice(`${keptBothHeadline(records)}. Nothing was lost.`, 15000);
+  // Called after this window's own actions and when the background helper
+  // reports. Never blocks anything: each new kept-both gets one quiet notice
+  // on this computer, remembered across restarts.
+  noteKeptBoth(count, date) {
+    this.keptBothInfo = { count, date };
+    if (!count) return;
+    const key = 'git-sync-desktop-kept-both-announced';
+    const announced = Math.max(this.keptBothAnnounced || 0, Number(this.app.loadLocalStorage?.(key)) || 0);
+    if (date <= announced) return;
+    this.keptBothAnnounced = date; this.app.saveLocalStorage?.(key, String(date));
+    const notice = new Notice(`${keptBothHeadline(count)}. Nothing was lost.`, 15000);
     const host = notice.messageEl || notice.noticeEl;
     const button = host?.createEl?.('button', { text: 'Review', cls: 'vault-sync-notice-button' });
     button?.addEventListener('click', event => { event.stopPropagation(); notice.hide(); this.openKeptBoth(); });
@@ -93,6 +98,8 @@ module.exports = class VaultGitSyncPlugin extends Plugin {
       if (helper) {
         try {
           const record = JSON.parse(await fs.readFile(file, 'utf8'));
+          // The helper kept both versions somewhere: say so here, once.
+          this.noteKeptBoth(record.keptBoth || 0, record.keptBothAt || 0);
           if (record.date > seen && (!this.lastEdit || this.lastEdit <= record.date)) {
             seen = record.date; this.savedAt = record.savedAt; this.verifiedAt = record.verifiedAt; this.verifiedSHA = record.verifiedSHA;
             this.outcome = { kind: record.kind === 'complete' && !record.verifiedAt ? 'local' : record.kind };
@@ -123,7 +130,7 @@ class SyncEngine {
   supported() { return ['darwin', 'win32', 'linux'].includes(process.platform); }
   openSetup() {}
   async runAction(action, options = {}) {
-    if (!['sync', 'commit', 'pull', 'merge', 'push', 'status', 'finish', 'force', 'inspect', 'prepare', 'connect', 'upload', 'review', 'resolve', 'recover', 'replacement-preview', 'whole-preview', 'approve-deletions', 'merge-protected', 'history', 'history-files', 'restore-history', 'recovery-notes', 'note-history', 'recovery-preview', 'restore-selection', 'settle-kept-both'].includes(action)) return false;
+    if (!['sync', 'commit', 'pull', 'merge', 'push', 'status', 'finish', 'force', 'inspect', 'prepare', 'connect', 'upload', 'review', 'resolve', 'recover', 'replacement-preview', 'whole-preview', 'approve-deletions', 'merge-protected', 'history', 'history-files', 'restore-history', 'recovery-notes', 'note-history', 'recovery-preview', 'restore-selection', 'kept-both', 'settle-kept-both'].includes(action)) return false;
     if (action === 'force' && !['ours', 'theirs'].includes(options.preference)) return false;
     if (!this.supported()) {
       new Notice('Git Sync Desktop requires desktop Obsidian on macOS, Windows, or Linux.', 10000);
@@ -134,6 +141,7 @@ class SyncEngine {
       return false;
     }
     const previousOutcome = this.outcome;
+    const previousAttention = this.attention;
     const previousFeedback = this.feedback;
     this.syncing = true;
     this.attention = null;
@@ -323,9 +331,11 @@ class SyncEngine {
         this.verifiedSHA = prior.verifiedSHA || this.verifiedSHA;
       } catch { }
       publishState = async () => {
-        if (['history', 'history-files', 'recovery-notes', 'note-history', 'recovery-preview', 'replacement-preview', 'whole-preview'].includes(action)) return;
+        if (['history', 'history-files', 'recovery-notes', 'note-history', 'recovery-preview', 'replacement-preview', 'whole-preview', 'kept-both'].includes(action)) return;
         // Persist only coarse state, never errors, paths or document contents.
-        const data = { savedAt: this.savedAt || null, verifiedAt: this.verifiedAt || null, verifiedSHA: this.verifiedSHA || null, kind: this.outcome?.kind || 'idle', localSaved, date: Date.now(), attention: this.attention?.kind || null, count: this.attention?.paths?.length || 0 };
+        const kept = safety.data.keptBoth || [];
+        const data = { savedAt: this.savedAt || null, verifiedAt: this.verifiedAt || null, verifiedSHA: this.verifiedSHA || null, kind: this.outcome?.kind || 'idle', localSaved, date: Date.now(), attention: this.attention?.kind || null, count: this.attention?.paths?.length || 0,
+          keptBoth: keptBothCount(kept), keptBothAt: Math.max(0, ...kept.map(record => record.date || 0)) };
         await fs.writeFile(statusFile + '.tmp', JSON.stringify(data));
         await fs.rename(statusFile + '.tmp', statusFile);
       };
@@ -394,6 +404,10 @@ class SyncEngine {
         this.outcome = { kind: this.review.length ? 'attention' : 'pending' };
         return done(this.review.length ? `${this.review.length} files still need your choice.` : 'Choices saved. Finish syncing to upload.');
       }
+      if (action === 'kept-both') {
+        // Only lists them (already loaded above); nothing changes.
+        this.attention = previousAttention; this.outcome = previousOutcome; this.report(previousFeedback); return true;
+      }
       if (action === 'settle-kept-both') {
         const ids = options.id ? [options.id] : (safety.data.keptBoth || []).map(record => record.id);
         let problem = null;
@@ -401,6 +415,7 @@ class SyncEngine {
           try { await safety.settleKeptBoth({ id, choice: options.choice }); } catch (error) { problem = error; }
         }
         this.keptBoth = safety.data.keptBoth || [];
+        this.attention = previousAttention;
         if (problem) throw problem;
         if (options.choice === 'both') { this.outcome = previousOutcome; this.report(previousFeedback); return true; }
         this.outcome = { kind: 'pending' };
@@ -1047,8 +1062,9 @@ function otherDevicePath(name, taken) {
     if (!taken(candidate)) return candidate;
   }
 }
+function keptBothCount(records) { return new Set(records.map(record => record.path)).size; }
 function keptBothHeadline(records) {
-  const count = new Set(records.map(record => record.path)).size;
+  const count = typeof records === 'number' ? records : keptBothCount(records);
   return count === 1 ? 'Kept both versions in 1 file' : `Kept both versions in ${count} files`;
 }
 function keptBothSummary(record) {
@@ -1823,7 +1839,13 @@ class IncomingReplacementModal extends Modal {
 // to look through when convenient; closing it changes nothing.
 class KeptBothModal extends Modal {
   constructor(app, plugin) { super(app); this.plugin = plugin; }
-  onOpen() { this.render(); }
+  onOpen() { this.setTitle('Kept both versions'); this.ready = this.load(); }
+  onClose() { this.closed = true; }
+  // The background helper may have kept both since this window last looked.
+  async load() {
+    const ok = await this.plugin.runAction('kept-both', { automatic: true });
+    if (!this.closed) this.render(ok ? null : this.plugin.feedback);
+  }
   render(problem) {
     const records = this.plugin.keptBoth || [], root = this.contentEl; root.empty();
     this.setTitle(records.length ? keptBothHeadline(records) : 'Nothing left to review');
@@ -1857,8 +1879,8 @@ class SyncHomeModal extends Modal {
     const update = () => { status.textContent = this.plugin.feedback; times.textContent = savedTimes(this.plugin); };
     this.plugin.listeners.add(update); this.cleanup = () => this.plugin.listeners.delete(update);
     new Setting(this.contentEl).addButton(b => b.setButtonText((this.plugin.attention || this.plugin.outcome?.kind === 'attention') ? 'Review and continue' : 'Sync now').setCta().onClick(async () => { this.close(); await this.plugin.syncVault(); }));
-    if (this.plugin.keptBoth?.length) {
-      new Setting(this.contentEl).setName(keptBothHeadline(this.plugin.keptBoth))
+    if (this.plugin.keptBothInfo?.count) {
+      new Setting(this.contentEl).setName(keptBothHeadline(this.plugin.keptBothInfo.count))
         .setDesc('Both devices changed the same thing, so both were kept. Nothing was lost.')
         .addButton(b => b.setButtonText('Review').onClick(() => { this.close(); this.plugin.openKeptBoth(); }))
         .addButton(b => b.setButtonText('Dismiss').onClick(async () => { this.close(); await this.plugin.runAction('settle-kept-both', { choice: 'both', automatic: true }); }));

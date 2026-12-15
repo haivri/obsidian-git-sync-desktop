@@ -1109,7 +1109,7 @@ test('kept-both review names each file, says what happened, and every button is 
     { id: 'b', path: 'Old.md', kind: 'editedOverDelete', deletedHere: true },
     { id: 'c', path: 'Scans/Scan.pdf', kind: 'file', otherPath: 'Scans/Scan (other device).pdf' },
   ], feedback: '', async runAction(action, options) { actions.push([action, options.id, options.choice]); this.keptBoth = this.keptBoth.filter(x => x.id !== options.id); return true; } };
-  const modal = new api.KeptBothModal({}, plugin); modal.open();
+  const modal = new api.KeptBothModal({}, plugin); modal.open(); await modal.ready;
   const text = el => [el.textContent, ...el.children.flatMap(text)].join('\n');
   assert.match(text(modal.contentEl), /both versions were kept and syncing carried on/);
   assert.match(api.keptBothSummary(plugin.keptBoth[0]), /Both wordings are in the note, the other device’s first/);
@@ -1120,7 +1120,34 @@ test('kept-both review names each file, says what happened, and every button is 
   // Deleting after all means siding with the device that deleted it.
   await buttons.find(b => b.text === 'Delete it after all').callback();
   await buttons.find(b => b.text === 'Use the other device’s only').callback();
-  assert.deepEqual(actions, [['settle-kept-both', 'b', 'phone'], ['settle-kept-both', 'a', 'other']]);
+  assert.deepEqual(actions, [['kept-both', undefined, undefined], ['settle-kept-both', 'b', 'phone'], ['settle-kept-both', 'a', 'other']]);
+});
+
+test('kept-both is announced once, including when the background helper did the sync', async t => {
+  const f = fixture(t), peer = makePeer(f);
+  fs.writeFileSync(path.join(peer, 'note.md'), 'server\n'); f.git(peer, 'add', '.'); f.git(peer, 'commit', '-m', 'Server'); f.git(peer, 'push');
+  fs.writeFileSync(path.join(f.vault, 'note.md'), 'computer\n');
+  // The helper runs the same engine with no Obsidian window.
+  const helper = load({ home: f.dir, vault: f.vault });
+  assert.equal(await helper.instance.syncVault(), true, helper.instance.feedback);
+  assert.ok(!helper.notices.some(text => /Kept both/.test(text)));
+  const record = JSON.parse(fs.readFileSync(helper.instance.statusFile, 'utf8'));
+  assert.equal(record.keptBoth, 1); assert.ok(record.keptBothAt > 0);
+  assert.ok(!/note\.md/.test(JSON.stringify(record)));
+  // Obsidian reads that coarse status and says so one time, across restarts.
+  const stored = {}, { instance, notices } = load({ home: f.dir, vault: f.vault });
+  instance.app.loadLocalStorage = key => stored[key]; instance.app.saveLocalStorage = (key, value) => { stored[key] = value; };
+  instance.noteKeptBoth(record.keptBoth, record.keptBothAt); instance.noteKeptBoth(record.keptBoth, record.keptBothAt);
+  assert.deepEqual(notices.filter(text => /Kept both/.test(text)), ['Kept both versions in 1 file. Nothing was lost.']);
+  const restarted = load({ home: f.dir, vault: f.vault });
+  restarted.instance.app.loadLocalStorage = key => stored[key]; restarted.instance.app.saveLocalStorage = () => {};
+  restarted.instance.noteKeptBoth(record.keptBoth, record.keptBothAt);
+  assert.equal(restarted.notices.filter(text => /Kept both/.test(text)).length, 0);
+  // Review loads the list the helper wrote, and dismissing clears the count for everyone.
+  assert.equal(await instance.runAction('kept-both', { automatic: true }), true, instance.feedback);
+  assert.equal(instance.keptBoth.length, 1);
+  assert.equal(await instance.runAction('settle-kept-both', { choice: 'both', automatic: true }), true, instance.feedback);
+  assert.equal(JSON.parse(fs.readFileSync(instance.statusFile, 'utf8')).keptBoth, 0);
 });
 
 test('protected merge shows the exact final note and requires every passage choice', async () => {
