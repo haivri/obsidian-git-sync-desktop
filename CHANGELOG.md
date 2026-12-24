@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Review one conflict file at a time in the same order as VaultBridge. Scroll long lines sideways, choose from four fixed positions, and submit the batch from the summary.
+- Start a one-file merge with both wordings included. Preview lets you edit passages or the entire file.
+
 ## 1.10.0
 
 - Pause sync when files need a decision, including syncs from the background helper.

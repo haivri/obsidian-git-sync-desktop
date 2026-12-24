@@ -1637,7 +1637,7 @@ function showWords(container, before, text) {
 // Only the confirmation button applies a draft. Keep drafts in this
 // plugin instance so closing the modal never persists note text.
 class ConflictReviewModal extends Modal {
-  constructor(app, plugin) { super(app); this.plugin = plugin; this.collapsed = new Set(); }
+  constructor(app, plugin) { super(app); this.plugin = plugin; this.position = 0; this.passage = 0; }
   onOpen() { this.plugin.reviewOpen = true; this.setTitle('Resolve conflicts'); void this.render(); }
   onClose() { this.closed = true; this.plugin.reviewOpen = false; }
   async render(problem) {
@@ -1652,6 +1652,8 @@ class ConflictReviewModal extends Modal {
       return { entry, draft: same ? draft : { path: entry.path, fingerprint: entry.fingerprint, copyPath: entry.copyPath, choices: {} } };
     });
     this.plugin.reviewDrafts = new Map(this.rows.map(r => [r.entry.path, r.draft]));
+    this.position = Math.max(0, this.rows.findIndex(row => !this.complete(row)));
+    this.passage = 0;
     this.problem = problem; this.draw();
   }
   summary({ entry, draft }) {
@@ -1664,30 +1666,46 @@ class ConflictReviewModal extends Modal {
     }
   }
   complete({ draft }) { return !!draft.choice && (draft.choice !== 'merged' || draft.content !== undefined); }
-  draw(confirm = false) {
-    const root = this.contentEl, scroll = root.scrollTop;
+  go(index) {
+    if (this.busy) return;
+    this.position = index; this.passage = 0;
+    this.draw();
+  }
+  draw(confirm = false, details = false) {
+    const root = this.contentEl;
     root.empty();
+    root.scrollTop = 0;
+    this.setTitle(confirm ? 'Review changes' : details ? 'File details' : 'Resolve conflicts');
     if (this.problem) root.createEl('p', { text: this.problem, attr: { role: 'alert' } });
     if (!this.rows.length) { root.createEl('p', { text: 'No remaining conflicts. Check sync status to continue.' }); return; }
-    root.createEl('p', { text: confirm ? 'Check what will change. Both originals remain in recovery.' :
-      'Both originals are protected. Choose a result for each file. Nothing is applied until you confirm.' });
-    for (const row of this.rows) {
-      if (confirm) root.createEl('p', { text: row.entry.path + ' — ' + this.summary(row) });
-      else this.card(root, row);
+    const current = this.rows[this.position];
+    const last = this.position === this.rows.length - 1;
+    if (confirm) {
+      root.createEl('p', { text: (this.plugin.reviewLocalOnly ? 'Submit saves locally.' : 'Submit applies your choices and syncs.') +
+        ' Both originals remain in recovery.' });
+      for (const [index, row] of this.rows.entries()) {
+        new Setting(root).setName(row.entry.path).setDesc(this.summary(row))
+          .addButton(b => b.setButtonText('Edit').onClick(() => this.go(index)));
+      }
+    } else {
+      this.card(root, current, details);
     }
-    const count = this.rows.filter(r => this.complete(r)).length;
-    const footer = root.createDiv({ cls: 'vault-sync-footer' });
-    const progress = this.rows.length === 1 ? (count ? '1 file reviewed' : '1 file needs a choice') :
-      count + ' of ' + this.rows.length + ' files reviewed';
-    footer.createEl('strong', { text: progress, attr: { 'aria-live': 'polite' } });
-    const actions = new Setting(footer);
-    actions.addButton(b => b.setButtonText(confirm ? 'Back to choices' : 'Later').onClick(() => {
-      if (!this.busy) confirm ? this.draw() : this.close();
+    const actions = new Setting(root.createDiv({ cls: 'vault-sync-footer' }));
+    if (details) {
+      actions.addButton(b => b.setButtonText('Done').setCta().onClick(() => this.draw()));
+      return;
+    }
+    actions.addButton(b => b.setButtonText('Later').onClick(() => { if (!this.busy) this.close(); }));
+    actions.addButton(b => b.setButtonText('Back').setDisabled(!confirm && this.position === 0).onClick(() => {
+      if (this.busy) return;
+      if (confirm) this.draw();
+      else if (this.position > 0) this.go(this.position - 1);
     }));
-    actions.addButton(b => b.setButtonText(!confirm ? 'Review changes' : this.plugin.reviewLocalOnly ? 'Apply locally' : 'Apply choices and sync')
-      .setCta().setDisabled(count !== this.rows.length).onClick(async () => {
-        if (this.busy || count !== this.rows.length) return;
-        if (!confirm) return this.draw(true);
+    const ready = confirm ? this.rows.every(row => this.complete(row)) : this.complete(current);
+    actions.addButton(b => b.setButtonText(confirm ? 'Submit' : last ? 'Review' : 'Next')
+      .setCta().setDisabled(!ready).onClick(async () => {
+        if (this.busy || !ready) return;
+        if (!confirm) return last ? this.draw(true) : this.go(this.position + 1);
         this.busy = true; b.setDisabled(true).setButtonText('Applying…');
         const localOnly = this.plugin.reviewLocalOnly;
         const applied = await this.plugin.runAction('resolve-batch', { items: this.rows.map(r => r.draft) });
@@ -1698,65 +1716,92 @@ class ConflictReviewModal extends Modal {
         if (localOnly) await this.plugin.runAction('finish');
         else await this.plugin.syncVault();
       }));
-    root.scrollTop = confirm ? 0 : scroll;
   }
-  pick(parent, options, selected, choose) {
+  pick(parent, options, selected, choose, details = false) {
     const row = new Setting(parent);
-    for (const [value, label] of options) row.addButton(b => {
-      b.setButtonText((value === selected ? '✓ ' : '') + label).onClick(() => {
-        if (this.busy || value === selected) return;
-        choose(value); this.draw();
+    for (const [value, label, disabled] of options) row.addButton(b => {
+      b.setButtonText(label).setDisabled(!!disabled).onClick(() => {
+        if (this.busy || disabled || value === selected) return;
+        choose(value); this.draw(false, details);
       });
       b.buttonEl?.setAttribute('aria-pressed', String(value === selected));
     });
   }
-  card(root, row) {
+  card(root, row, details) {
     const { entry, draft } = row, local = entry.sides['2'], server = entry.sides['3'];
     const clashes = entry.merge?.blocks.filter(b => b.conflict) || [];
-    if (draft.choice === 'merged' && clashes.every(block => draft.choices[block.id]))
-      draft.content ??= renderMerge(entry.merge, draft.choices);
-    const card = root.createEl('details', { cls: 'vault-git-sync-review vault-sync-choice' });
-    card.open = !this.collapsed.has(entry.path);
-    card.ontoggle = () => card.open ? this.collapsed.delete(entry.path) : this.collapsed.add(entry.path);
-    card.createEl('summary', { text: entry.path + (clashes.length > 1 ? ' · ' + clashes.length + ' disputed passages' : '') +
-      ' · ' + (this.complete(row) ? '✓ ' : '') + this.summary(row) });
-    const options = [['phone', local ? 'Keep this computer’s' : 'Keep local deletion'], ['server', server ? 'Keep server' : 'Keep server deletion']];
-    if (!local && !server) {
-      card.createEl('p', { text: 'Renamed on both sides. Remove the old path and review each new name below.' });
-      options.splice(0, 2, ['phone', 'Remove old path']);
-    } else if (!local || !server) {
-      card.createEl('p', { text: !entry.sides['1'] ? 'Renamed file. Keep or remove this name.' :
-        !local ? 'Deleted on this computer and edited on the server.' : 'Deleted on the server and edited on this computer.' });
-      const survivor = local || server;
-      if (!survivor.binary && !isPointer(survivor)) showWords(card, entry.sides['1']?.text, survivor.text);
-    } else if (!entry.merge) {
-      card.createEl('p', { text: entry.mergeUnavailable || (entry.path.startsWith('.obsidian/') ?
-        'Choose one active settings file. Separate copies cannot be activated.' : 'This file requires a whole-file choice.') });
-    }
-    if (entry.merge) options.push(['merged', 'Merge into one']);
-    if (entry.copyPath) options.push(['both', 'Keep two files']);
     const merging = draft.choice === 'merged';
+    const card = root.createDiv({ cls: 'vault-sync-choice' });
     const pane = (grid, title, lines, start, before) => {
       const box = grid.createDiv({ cls: 'vault-sync-pane' });
       box.createEl('h4', { text: title + (start ? ' · Line ' + start : '') });
       showWords(box, before, lines.join('\n'));
     };
-    let host = card;
-    for (const [index, block] of clashes.entries()) {
-      if (!merging && index === 1) {
-        host = card.createEl('details');
-        host.createEl('summary', { text: 'Compare remaining passages' });
-      }
-      const grid = host.createDiv({ cls: 'vault-sync-compare' + (entry.created ? '' : ' vault-sync-compare-3') });
+    const compare = (host, block) => {
+      const grid = host.createDiv({ cls: 'vault-sync-compare vault-sync-compare-3' });
       const before = entry.created ? null : block.base.join('\n');
-      if (!entry.created) pane(grid, 'Before', block.base, block.lines?.before, null);
+      pane(grid, 'Before', entry.created ? ['No earlier version'] : block.base, block.lines?.before, null);
       pane(grid, 'This computer', block.local, block.lines?.local, before ?? block.server.join('\n'));
       pane(grid, 'Server', block.server, block.lines?.server, before ?? block.local.join('\n'));
-      if (merging) this.pick(card, [['local', 'This computer'], ['server', 'Server'], ['both', 'Both · server first']], draft.choices[block.id], side => {
-        draft.choices[block.id] = side; delete draft.content;
+    };
+    if (!details) {
+      const header = new Setting(card.createDiv({ cls: 'vault-sync-step-heading' }))
+        .setName('File ' + (this.position + 1) + ' of ' + this.rows.length)
+        .setDesc(clashes.length ? 'Passage ' + (this.passage + 1) + ' of ' + clashes.length : 'Whole file');
+      for (const [label, delta] of [['Previous passage', -1], ['Next passage', 1]]) {
+        const index = this.passage + delta;
+        header.addButton(b => b.setButtonText(label).setDisabled(!clashes[index]).onClick(() => {
+          if (!this.busy && clashes[index]) { this.passage = index; this.draw(); }
+        }));
+      }
+      header.addButton(b => b.setButtonText(merging ? 'Preview' : 'Details').onClick(() => { if (!this.busy) this.draw(false, true); }));
+      card.createEl('h3', { cls: 'vault-sync-file', text: entry.path, attr: { title: entry.path } });
+      const comparison = card.createDiv({ cls: 'vault-sync-step-panes' });
+      let guidance = 'Choose a result for the whole file.';
+      if (clashes.length) compare(comparison, clashes[this.passage]);
+      else {
+        const grid = comparison.createDiv({ cls: 'vault-sync-compare vault-sync-compare-3' });
+        for (const [title, side, empty] of [['Before', entry.sides['1'], 'No earlier version'],
+          ['This computer', local, 'File absent on this computer'], ['Server', server, 'File absent on server']]) {
+          pane(grid, title, [!side ? empty : side.binary || isPointer(side) ? 'No text preview' : side.text], null, null);
+        }
+        if (!local && !server) guidance = 'Renamed on both sides. Remove the old path and review each new name.';
+        else if (!local || !server) guidance = !entry.sides['1'] ? 'Renamed file. Keep or remove this name.' :
+          !local ? 'Deleted on this computer and edited on the server.' : 'Deleted on the server and edited on this computer.';
+        else if (!entry.merge) guidance = entry.mergeUnavailable || (entry.path.startsWith('.obsidian/') ?
+          'Choose one active settings file. Separate copies cannot be activated.' : 'This file requires a whole-file choice.');
+      }
+      card.createDiv({ cls: 'vault-sync-guidance', text: draft.choice ? this.summary(row) : guidance, attr: { 'aria-live': 'polite' } });
+      this.pick(card.createDiv({ cls: 'vault-sync-results' }), [
+        ['phone', local ? 'This computer' : 'This computer · Remove path'],
+        ['server', server ? 'Server' : 'Server · Remove path', !local && !server],
+        ['merged', 'Keep both, one file', !entry.merge],
+        ['both', 'Keep both, separate files', !entry.copyPath]
+      ], draft.choice, choice => {
+        if (choice === 'merged' && draft.content === undefined) {
+          for (const block of clashes) draft.choices[block.id] = 'both';
+          draft.content = renderMerge(entry.merge, draft.choices);
+        }
+        draft.choice = choice;
       });
+      return;
     }
-    this.pick(card, options, draft.choice, choice => { draft.choice = choice; });
+    card.createEl('h3', { text: entry.path });
+    card.createEl('p', { text: this.summary(row) });
+    if (merging) {
+      card.createEl('h4', { text: 'Final file · edit the preview below' });
+      const input = card.createEl('textarea', { cls: 'vault-git-sync-result', attr: { 'aria-label': 'Merged ' + entry.path } });
+      input.value = draft.content;
+      input.oninput = () => { draft.content = input.value; };
+      card.createEl('small', { text: 'Changing a passage regenerates this preview and replaces manual edits.' });
+      for (const block of clashes) {
+        compare(card, block);
+        this.pick(card, [['local', 'This computer'], ['server', 'Server'], ['both', 'Both · server first']], draft.choices[block.id], side => {
+          draft.choices[block.id] = side;
+          draft.content = renderMerge(entry.merge, draft.choices);
+        }, true);
+      }
+    }
     if (clashes.length) {
       const context = card.createEl('details');
       const left = noteLines(local.text), right = noteLines(server.text);
@@ -1777,13 +1822,6 @@ class ConflictReviewModal extends Modal {
       for (const [side, title] of [[local, 'This computer'], [server, 'Server']]) {
         pane(grid, title, noteLines(side.text).map((line, i) => (i + 1) + '  ' + line), null, null);
       }
-    }
-    if (merging && clashes.every(block => draft.choices[block.id])) {
-      card.createEl('h4', { text: 'Final file · edit the preview below' });
-      const input = card.createEl('textarea', { cls: 'vault-git-sync-result', attr: { 'aria-label': 'Merged ' + entry.path } });
-      input.value = draft.content;
-      input.oninput = () => { draft.content = input.value; };
-      card.createEl('small', { text: 'Changing a passage regenerates this preview and replaces manual edits.' });
     }
   }
 }

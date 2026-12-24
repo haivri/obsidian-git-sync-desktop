@@ -75,18 +75,55 @@ test('conflict card: latched choices are reversible until batch confirmation', a
   const shown = text(modal.contentEl);
   for (const expected of ['demo', 'Before', 'This computer', 'Server', 'old', 'left', 'right']) assert.ok(shown.includes(expected), expected);
   const tap = label => buttons.findLast(b => b.text === label).callback();
-  await tap('Keep server');
-  await tap('Merge into one');
   await tap('Server');
+  await tap('Keep both, one file');
+  assert.equal(modal.rows[0].draft.content, 'LOCAL\ncontext\nright\nleft\ncontext two\nSERVER\n');
+  await tap('Preview');
+  await tap('Server');
+  await tap('Done');
   assert.equal(actions.join(','), 'review');
   await modal.render();
-  assert.ok(buttons.some(b => b.text === '✓ Server'));
-  await tap('Review changes');
+  assert.equal(modal.rows[0].draft.choice, 'merged');
+  await tap('Review');
   assert.equal(resolved, undefined);
-  await tap('Apply choices and sync');
+  await tap('Submit');
   assert.equal(resolved.choice, 'merged');
   assert.equal(resolved.content, 'LOCAL\ncontext\nright\ncontext two\nSERVER\n');
   assert.equal(actions.join(','), 'review,review,resolve-batch,sync');
+});
+
+test('wizard keeps one file in view and waits for Submit after the last file', async () => {
+  const { ui, api, buttons } = load();
+  const base = 'a\nold\nb\nolder\nend', local = 'a\nnew\nb\nnewer\nend', server = 'a\none\nb\ntwo\nend';
+  const review = ['One.md', 'Two.md'].map(path => ({ path, fingerprint: path, copyPath: path + '.copy',
+    sides: { '1': { text: base }, '2': { text: local }, '3': { text: server } }, merge: api.mergeNote(base, local, server) }));
+  let submitted;
+  const plugin = { review, async runAction(action, options) {
+    if (action === 'resolve-batch') submitted = options.items;
+    return true;
+  }, async syncVault() {} };
+  const modal = new ui.ConflictReviewModal({}, plugin); await modal.render();
+  const visible = el => [el.textContent, ...el.children.flatMap(visible)].join('\n');
+  const click = label => {
+    const button = buttons.findLast(b => b.text === label);
+    assert.ok(button && !button.disabled, label); buttons.length = 0;
+    return button.callback();
+  };
+  assert.doesNotMatch(visible(modal.contentEl), /Two.md/);
+  assert.ok(buttons.find(b => b.text === 'Next').disabled);
+  click('Next passage');
+  assert.match(visible(modal.contentEl), /older/);
+  click('Keep both, separate files'); click('Next');
+  assert.match(visible(modal.contentEl), /Two.md/);
+  assert.ok(!buttons.some(b => b.text === 'Submit'));
+  click('Keep both, one file'); click('Back');
+  assert.equal(modal.rows[0].draft.choice, 'both');
+  click('Next'); click('Review');
+  assert.equal(submitted, undefined);
+  click('Edit'); click('This computer'); click('Review');
+  await click('Submit');
+  assert.equal(submitted[0].choice, 'both');
+  assert.equal(submitted[1].choice, 'phone');
 });
 
 test('conflict card: a deleted note and an attachment each get a plain sentence and whole-file choices', async () => {
@@ -95,8 +132,8 @@ test('conflict card: a deleted note and an attachment each get a plain sentence 
   const modal = new ui.ConflictReviewModal({}, plugin); await modal.render();
   const text = el => [el.textContent, ...el.children.flatMap(text)].join('\n');
   assert.match(text(modal.contentEl), /Deleted on this computer/);
-  assert.ok(buttons.some(b => b.text === 'Keep local deletion') && buttons.some(b => b.text === 'Keep server'));
-  assert.ok(!buttons.some(b => b.text === 'Keep two files'));
+  assert.ok(buttons.some(b => b.text === 'This computer · Remove path') && buttons.some(b => b.text === 'Server'));
+  assert.equal(buttons.filter(b => b.text.startsWith('Keep both,') && b.disabled).length, 2);
 });
 
 test('replacement UI shows what will be lost and does not restore before confirmation', async () => {

@@ -98,14 +98,22 @@ ticks a task and the other rewords it, when both add lines at the same place,
 and for Obsidian settings (key by key, newer value on a clash).
 
 When changes clash, sync pauses before uploading. **Resolve conflicts**
-shows the file paths, earlier wording, and numbered changes from both sides.
-Choose a whole original, **Merge into one** to pick individual passages and
-edit the preview, or **Keep two files** to save the server original beside
-the local file. Selecting both wordings puts the server wording first.
+shows one file at a time. Compare **Before**, **This computer**, and
+**Server** with line numbers and highlighted changes. Scroll sideways to
+read long lines. Use the passage controls to inspect other disputed lines.
 
-Review the summary and select **Apply choices and sync** to finish. **Later**
-leaves the files alone and retains the draft in memory. A manual local merge
-stays local. Older **Kept both versions** records remain available for review.
+- **This computer** or **Server** keeps that whole version, including a deletion.
+- **Keep both, one file** includes compatible edits and puts both wordings
+  of each clash in the note, server first. Open **Preview** to edit the text
+  or choose a different result for individual passages.
+- **Keep both, separate files** keeps the local file in place and saves the
+  server original beside it. **Details** shows the new name.
+
+Use **Next** and **Back** to move between files. Choose **Review** on the
+last file and check the summary. You can still edit any choice. **Submit**
+applies the batch and resumes sync. A manual local merge stays local.
+**Later** leaves the files alone and retains the draft in memory.
+Older **Kept both versions** records remain available for review.
 
 **Check this before it is saved** appears when a note goes back to an older
 version, loses most of its text, a received file is deleted, or many files are
