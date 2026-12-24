@@ -1,14 +1,9 @@
 # Sync rules
 
 These rules are shared by VaultBridge (iPhone) and Git Sync Desktop (Obsidian
-plugin). Both apps implement them and test them with the same cases. The aim:
-anything that loses nothing happens without a question. Even a true clash of
-wording keeps both versions and tells you afterwards; a question is asked only
-for the two cases at the end of rule C.
-
-Git keeps every saved version, and both apps keep recovery references before
-they combine anything. "Automatic" below never discards a version; it only
-decides what the note shows next.
+plugin). Both apps automatically combine compatible edits. When a choice is needed,
+they protect both originals and pause before uploading. Git history and
+recovery references retain the original versions.
 
 ## A. Saving this device's own edits
 
@@ -50,42 +45,32 @@ Combined without asking:
 | `.obsidian/**/*.json`, different keys | Merged key by key |
 | `.obsidian/**/*.json`, same key, different values | The newer save's value |
 
-## C. When the two devices truly clash
+## C. Review conflicting files before upload
 
-A true clash keeps both versions without a question (Robert, 2026-12-15). The
-sync carries on, and the app says afterwards where it kept both.
+When the same passage is rewritten differently, a deletion overlaps an edit,
+a new note has two incompatible versions, a file is renamed two ways or an
+attachment has two versions, pause the merge. Leave notes free of conflict
+markers. A background sync reports the pending review without deciding for
+the user. Earlier automatic combinations remain available for review.
 
-| Situation | Result |
+Show each path and the disputed text with line numbers and changed words.
+Offer full originals and surrounding context. Select one result per file.
+
+| Choice | Result |
 |---|---|
-| Both devices changed the wording of the same line differently | Both lines; other device's first |
-| A passage rewritten to different lengths on each device | Each rewritten passage whole; other device's first |
-| Both created the same note with different text | One note holding both; other device's lines first where they differ |
-| One device deleted lines the other reworded | The reworded lines |
-| One device deleted a note the other edited | The edited note |
-| An attachment or other non-mergeable file changed on both devices | This device's file stays; the other's is saved beside it as `name (other device).ext` |
+| Keep iPhone or this computer | Use the entire local original, excluding server-only edits |
+| Keep server | Use the entire server original, excluding local-only edits |
+| Merge into one | Include compatible edits and select local, server or both for each disputed passage. Both puts the server wording first. Save the editable preview |
+| Keep two files | Preserve the local original in place and the server original beside it as `name (Server).ext`, then `name (Server 2).ext` and so on if taken |
 
-In a passage with the same number of lines on every side, only the lines that
-really clash are doubled; the rest follow rule B.
+Only merge readable notes. Do not offer separate copies for Obsidian settings.
+Show explicit deletion and filename choices for missing or renamed paths.
+Show the exact destination of a second file before confirmation.
 
-Afterwards the vault shows one quiet line, "Kept both versions in N files",
-with **Review** and **Dismiss**. Review lists each file with one sentence on
-what happened and three choices: keep both, use this device's only, use the
-other device's only (for a deleted note: keep it, or delete it after all).
-Choosing one device's version changes the file only while it is still exactly
-as it was combined; a file edited since is left alone. Whatever a choice
-replaces or removes is copied to the safety folder first, and both original
-versions stay in recovery references.
-
-A choice is still asked when:
-
-- A file was renamed two different ways. There is no automatic answer that
-  cannot surprise.
-- A branch is merged by hand from the expert Git tools. That is a deliberate
-  manual action and keeps the review screen.
-
-That choice is shown as one card: the note's name, one sentence saying what
-happened, the text before and on each device with the changed words marked,
-and three equal buttons (keep this device's, keep the other device's, keep
-both). The last choice saves and uploads by itself. Until a choice is made the
-note on disk shows this device's text. Conflict markers are never written
-into a note, in either case.
+Selections remain editable through the summary. Later leaves the repository
+unchanged and keeps the draft in memory while the app is running. Before
+applying, recheck all original versions, working files and copy destinations.
+Back up files before replacing or removing them. An incomplete review cannot
+upload. After confirmation, finish a normal sync and verify the server. A
+manual local merge remains local. An interrupted review resumes from the
+remaining conflicts.

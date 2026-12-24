@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.10.0
+
+- Pause sync when files need a decision, including syncs from the background helper.
+- Compare numbered passages, select a whole file, edit a combined preview, or save two originals with a previewed filename.
+- Review all choices before applying them. Existing records from earlier automatic merges remain available.
+
 ## 1.9.0
 
 - Keep both versions when a sync finds a true clash, instead of pausing for a choice: both wordings of a reworded line (the other device's first), the edited note when the other device deleted it, and both files when an attachment changed on both devices (the other saved beside it as `name (other device).ext`).

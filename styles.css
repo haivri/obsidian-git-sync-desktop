@@ -70,3 +70,10 @@
 .vault-sync-choice .setting-item-control button { flex: 1 1 0; }
 .vault-sync-notice-button { margin-left: 12px; }
 @media (max-width: 900px) { .vault-sync-compare-3 { grid-template-columns: 1fr; } }
+
+.vault-sync-clear-review .vault-sync-choice { border-bottom: 1px solid var(--background-modifier-border); padding-block: 12px; }
+.vault-sync-choice > summary { font-weight: 600; overflow-wrap: anywhere; }
+.vault-sync-choice button[aria-pressed="true"] { background: var(--interactive-accent); color: var(--text-on-accent); }
+.vault-sync-choice textarea { width: 100%; font-family: var(--font-monospace); }
+.vault-sync-footer { position: sticky; bottom: 0; background: var(--background-primary); padding-top: 12px; border-top: 1px solid var(--background-modifier-border); }
+.vault-sync-footer .setting-item { border: 0; }

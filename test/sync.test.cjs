@@ -62,25 +62,31 @@ test('rule B: settings combine key by key and a same-key clash keeps the newer s
   assert.equal(api.mergeSettings(base, '{ broken', server, true), null);
 });
 
-test('conflict card: one tap on the last choice saves the note and finishes syncing', async () => {
+test('conflict card: latched choices are reversible until batch confirmation', async () => {
   const { api, ui, buttons } = load();
   const base = 'top\ncontext\nold\ncontext two\nend\n';
   const local = 'LOCAL\ncontext\nleft\ncontext two\nend\n';
   const server = 'top\ncontext\nright\ncontext two\nSERVER\n';
   const entry = { path: 'notes/demo.md', fingerprint: 'reviewed', sides: { '1': { text: base }, '2': { text: local }, '3': { text: server } }, merge: api.mergeNote(base, local, server) };
   let resolved; const actions = [];
-  const plugin = { review: [entry], async runAction(action, options) { actions.push(action); if (action === 'resolve') { resolved = options; this.review = []; } return true; }, async syncVault() { actions.push('sync'); } };
+  const plugin = { review: [entry], async runAction(action, options) { actions.push(action); if (action === 'resolve-batch') { resolved = options.items[0]; this.review = []; } return true; }, async syncVault() { actions.push('sync'); } };
   const modal = new ui.ConflictReviewModal({}, plugin); await modal.render();
   const text = el => [el.textContent, ...el.children.flatMap(text)].join('\n');
   const shown = text(modal.contentEl);
-  for (const expected of ['demo', 'Nothing is lost', 'both changed the same lines', 'Before', 'This computer', 'Other device', 'old', 'left', 'right']) assert.ok(shown.includes(expected), expected);
-  // Lines only one side changed are already combined and never shown as a choice.
-  assert.ok(!shown.includes('LOCAL') || shown.indexOf('LOCAL') > shown.indexOf('Write the result myself'));
-  assert.equal(buttons.filter(b => ['Keep this computer’s', 'Keep other device’s', 'Keep both'].includes(b.text)).length, 3);
-  await buttons.find(b => b.text === 'Keep other device’s').callback();
+  for (const expected of ['demo', 'Before', 'This computer', 'Server', 'old', 'left', 'right']) assert.ok(shown.includes(expected), expected);
+  const tap = label => buttons.findLast(b => b.text === label).callback();
+  await tap('Keep server');
+  await tap('Merge into one');
+  await tap('Server');
+  assert.equal(actions.join(','), 'review');
+  await modal.render();
+  assert.ok(buttons.some(b => b.text === '✓ Server'));
+  await tap('Review changes');
+  assert.equal(resolved, undefined);
+  await tap('Apply choices and sync');
   assert.equal(resolved.choice, 'merged');
-  assert.equal(api.renderMerge(entry.merge, resolved.choices), 'LOCAL\ncontext\nright\ncontext two\nSERVER\n');
-  assert.equal(actions.join(','), 'review,resolve,review,sync');
+  assert.equal(resolved.content, 'LOCAL\ncontext\nright\ncontext two\nSERVER\n');
+  assert.equal(actions.join(','), 'review,review,resolve-batch,sync');
 });
 
 test('conflict card: a deleted note and an attachment each get a plain sentence and whole-file choices', async () => {
@@ -88,9 +94,9 @@ test('conflict card: a deleted note and an attachment each get a plain sentence 
   const plugin = { review: [{ path: 'gone.md', fingerprint: 'f', sides: { '1': { text: 'a' }, '3': { text: 'b' } } }], async runAction() { return true; } };
   const modal = new ui.ConflictReviewModal({}, plugin); await modal.render();
   const text = el => [el.textContent, ...el.children.flatMap(text)].join('\n');
-  assert.match(text(modal.contentEl), /You deleted this file on this computer/);
-  assert.ok(buttons.some(b => b.text === 'Keep it deleted') && buttons.some(b => b.text === 'Keep other device’s'));
-  assert.ok(!buttons.some(b => b.text === 'Keep both'));
+  assert.match(text(modal.contentEl), /Deleted on this computer/);
+  assert.ok(buttons.some(b => b.text === 'Keep local deletion') && buttons.some(b => b.text === 'Keep server'));
+  assert.ok(!buttons.some(b => b.text === 'Keep two files'));
 });
 
 test('replacement UI shows what will be lost and does not restore before confirmation', async () => {
@@ -216,7 +222,7 @@ test('whole-file replacement previews newer content and rejects a stale confirma
   assert.ok(fs.readFileSync(path.join(f.vault, 'today.md'), 'utf8').includes('later'));
 });
 
-for (const kind of ['add/add', 'modify/delete']) test(`rule C, ${kind}: a sync keeps both without a question and says so afterwards`, async t => {
+for (const kind of ['add/add', 'modify/delete']) test(`rule C, ${kind}: a sync pauses until batch submission`, async t => {
   const f = fixture(t), peer = makePeer(f);
   const name = kind === 'add/add' ? 'new.md' : 'note.md';
   if (kind === 'add/add') {
@@ -228,17 +234,12 @@ for (const kind of ['add/add', 'modify/delete']) test(`rule C, ${kind}: a sync k
   }
   f.git(peer, 'add', '.'); f.git(peer, 'commit', '-m', 'Server change'); f.git(peer, 'push');
   const { instance } = load({ home: f.dir, vault: f.vault });
-  assert.equal(await instance.syncVault(), true, instance.feedback);
-  assert.equal(instance.attention, null);
-  assert.equal(f.git(f.remote, 'show', `main:${name}`), kind === 'add/add' ? '# List\n- [ ] server task\n- [x] local task' : 'original\nLocal journal');
-  assert.equal(instance.keptBoth.length, 1);
-  const record = instance.keptBoth[0];
-  assert.equal(record.path, name);
-  assert.equal(record.kind, kind === 'add/add' ? 'created' : 'editedOverDelete');
-  if (kind === 'modify/delete') assert.equal(record.deletedHere, false);
-  // Looking is optional; choosing afterwards is one step and is uploaded by the next sync.
-  assert.equal(await instance.runAction('settle-kept-both', { id: record.id, choice: 'other' }), true, instance.feedback);
-  assert.equal(instance.keptBoth.length, 0);
+  assert.equal(await instance.syncVault(), false);
+  assert.equal(instance.attention.kind, 'conflicts');
+  assert.equal(await instance.runAction('review'), true);
+  const entry = instance.review[0];
+  assert.equal(entry.path, name);
+  assert.equal(await instance.runAction('resolve-batch', { items: [{ ...entry, choice: 'server' }] }), true, instance.feedback);
   if (kind === 'add/add') assert.equal(fs.readFileSync(path.join(f.vault, name), 'utf8'), '# List\n- [ ] server task\n');
   else assert.equal(fs.existsSync(path.join(f.vault, name)), false);
   assert.equal(await instance.syncVault(), true, instance.feedback);
@@ -282,20 +283,17 @@ test('rule C: an attachment changed on both devices keeps both real files', asyn
   fs.writeFileSync(path.join(peer, 'scan.bin'), theirs);
   f.git(peer, 'add', '.'); f.git(peer, 'commit', '-m', 'Peer scan'); f.git(peer, 'push');
   fs.writeFileSync(path.join(f.vault, 'scan.bin'), mine);
+  assert.equal(await instance.syncVault(), false);
+  assert.equal(await instance.runAction('review'), true);
+  const entry = instance.review[0];
+  assert.equal(entry.copyPath, 'scan (Server).bin');
+  assert.equal(await instance.runAction('resolve-batch', { items: [{ ...entry, choice: 'both' }] }), true, instance.feedback);
   assert.equal(await instance.syncVault(), true, instance.feedback);
-  assert.equal(instance.attention, null);
-  assert.deepEqual(fs.readFileSync(path.join(f.vault, 'scan.bin')), mine);
-  assert.deepEqual(fs.readFileSync(path.join(f.vault, 'scan (other device).bin')), theirs);
-  assert.equal(JSON.stringify(instance.keptBoth.map(x => [x.path, x.kind, x.otherPath])), JSON.stringify([['scan.bin', 'file', 'scan (other device).bin']]));
   f.git(peer, 'pull');
-  assert.deepEqual(fs.readFileSync(path.join(peer, 'scan.bin')), mine);
-  assert.deepEqual(fs.readFileSync(path.join(peer, 'scan (other device).bin')), theirs);
-  // Using the other device's only puts it in place; the replaced file is backed up, not lost.
-  assert.equal(await instance.runAction('settle-kept-both', { id: instance.keptBoth[0].id, choice: 'other' }), true, instance.feedback);
-  assert.deepEqual(fs.readFileSync(path.join(f.vault, 'scan.bin')), theirs);
-  assert.equal(fs.existsSync(path.join(f.vault, 'scan (other device).bin')), false);
-  assert.equal(await instance.syncVault(), true, instance.feedback);
-  assert.equal(instance.attention, null);
+  for (const dir of [peer, f.vault]) {
+    assert.deepEqual(fs.readFileSync(path.join(dir, 'scan.bin')), mine);
+    assert.deepEqual(fs.readFileSync(path.join(dir, 'scan (Server).bin')), theirs);
+  }
 });
 
 test('rule C: a file renamed two different ways still asks', async t => {
@@ -311,6 +309,11 @@ test('rule C: a file renamed two different ways still asks', async t => {
   assert.equal(instance.attention.kind, 'conflicts');
   assert.equal((instance.keptBoth || []).length, 0);
   assert.equal(f.git(f.remote, 'rev-parse', 'main'), server);
+  assert.equal(await instance.runAction('review'), true);
+  const items = instance.review.map(e => ({ ...e, choice: e.sides['2'] ? 'phone' : 'server' }));
+  assert.equal(await instance.runAction('resolve-batch', { items }), true, instance.feedback);
+  assert.equal(await instance.syncVault(), true, instance.feedback);
+  for (const file of ['server-name.md', 'computer-name.md']) assert.equal(f.git(f.remote, 'show', 'main:' + file), body.trim());
 });
 
 test('rule C: a note edited after it was combined is left alone when one version is chosen', async t => {
@@ -318,8 +321,11 @@ test('rule C: a note edited after it was combined is left alone when one version
   fs.writeFileSync(path.join(peer, 'note.md'), 'server\n'); f.git(peer, 'add', '.'); f.git(peer, 'commit', '-m', 'Server'); f.git(peer, 'push');
   fs.writeFileSync(path.join(f.vault, 'note.md'), 'computer\n');
   const { instance } = load({ home: f.dir, vault: f.vault });
-  assert.equal(await instance.syncVault(), true, instance.feedback);
-  assert.equal(fs.readFileSync(path.join(f.vault, 'note.md'), 'utf8'), 'server\ncomputer\n');
+  const directory = path.join(f.vault, '.git', 'vault-sync');
+  fs.mkdirSync(directory, { recursive: true });
+  const combined = require('node:crypto').createHash('sha256').update('server\ncomputer\n').digest('hex');
+  fs.writeFileSync(path.join(directory, 'recovery.json'), JSON.stringify({ keptBoth: [{ path: 'note.md', kind: 'lines', id: 'old', combined }] }));
+  await instance.runAction('kept-both');
   fs.writeFileSync(path.join(f.vault, 'note.md'), 'server\ncomputer\nnewer thought\n');
   assert.equal(await instance.runAction('settle-kept-both', { id: instance.keptBoth[0].id, choice: 'phone' }), false);
   assert.match(instance.feedback, /has changed since it was combined/);
@@ -345,7 +351,7 @@ test('historical replacement rejects an edited file and retains binary whole-fil
   assert.deepEqual(fs.readFileSync(path.join(f.vault, 'binary.dat')), Buffer.from([0, 1, 2]));
 });
 
-test('settings changed on both devices combine silently; a wording clash keeps both wordings and can be undone', async t => {
+test('settings changed on both devices combine silently; a wording clash waits for review', async t => {
   const f = fixture(t), peer = makePeer(f);
   fs.mkdirSync(path.join(peer, '.obsidian'), { recursive: true });
   fs.writeFileSync(path.join(peer, '.obsidian', 'app.json'), '{\n  "fontSize": 16,\n  "theme": "dark"\n}\n');
@@ -363,17 +369,17 @@ test('settings changed on both devices combine silently; a wording clash keeps b
   fs.writeFileSync(path.join(peer, 'plan.md'), '# Plan\nMeet at 4pm\n');
   f.git(peer, 'add', '.'); f.git(peer, 'commit', '-m', 'Peer plan'); f.git(peer, 'push');
   fs.writeFileSync(path.join(f.vault, 'plan.md'), '# Plan\nMeet at 5pm\n');
-  // Rule C: both wordings are kept, the other device's first, and the sync finishes.
-  assert.equal(await instance.syncVault(), true, instance.feedback);
-  assert.equal(instance.attention, null);
-  assert.equal(fs.readFileSync(path.join(f.vault, 'plan.md'), 'utf8'), '# Plan\nMeet at 4pm\nMeet at 5pm\n');
-  assert.equal(f.git(f.remote, 'show', 'main:plan.md'), '# Plan\nMeet at 4pm\nMeet at 5pm');
-  assert.equal(JSON.stringify(instance.keptBoth.map(x => [x.path, x.kind, x.passages])), JSON.stringify([['plan.md', 'lines', 1]]));
-  assert.equal(await instance.runAction('settle-kept-both', { id: instance.keptBoth[0].id, choice: 'other' }), true, instance.feedback);
-  assert.equal(fs.readFileSync(path.join(f.vault, 'plan.md'), 'utf8'), '# Plan\nMeet at 4pm\n');
-  assert.equal(await instance.syncVault(), true, instance.feedback);
-  assert.equal(instance.attention, null);
+  assert.equal(await instance.runAction('sync', { automatic: true }), false);
   assert.equal(f.git(f.remote, 'show', 'main:plan.md'), '# Plan\nMeet at 4pm');
+  assert.equal(await instance.runAction('review'), true);
+  const entry = instance.review[0], block = entry.merge.blocks.find(b => b.conflict);
+  assert.equal(block.lines.local, 2);
+  const choices = { [block.id]: 'both' };
+  const content = load().api.renderMerge(entry.merge, choices);
+  assert.equal(content, '# Plan\nMeet at 4pm\nMeet at 5pm\n');
+  assert.equal(await instance.runAction('resolve-batch', { items: [{ ...entry, choice: 'merged', choices, content }] }), true, instance.feedback);
+  assert.equal(await instance.syncVault(), true, instance.feedback);
+  assert.equal(f.git(f.remote, 'show', 'main:plan.md'), content.trim());
 });
 
 function load({ home, vault, platform = process.platform, mobile = false, execute } = {}) {
@@ -1123,31 +1129,48 @@ test('kept-both review names each file, says what happened, and every button is 
   assert.deepEqual(actions, [['kept-both', undefined, undefined], ['settle-kept-both', 'b', 'phone'], ['settle-kept-both', 'a', 'other']]);
 });
 
-test('kept-both is announced once, including when the background helper did the sync', async t => {
+test('background helper reports conflicts without file names, repeated runs never auto-submit', async t => {
   const f = fixture(t), peer = makePeer(f);
   fs.writeFileSync(path.join(peer, 'note.md'), 'server\n'); f.git(peer, 'add', '.'); f.git(peer, 'commit', '-m', 'Server'); f.git(peer, 'push');
   fs.writeFileSync(path.join(f.vault, 'note.md'), 'computer\n');
-  // The helper runs the same engine with no Obsidian window.
-  const helper = load({ home: f.dir, vault: f.vault });
-  assert.equal(await helper.instance.syncVault(), true, helper.instance.feedback);
-  assert.ok(!helper.notices.some(text => /Kept both/.test(text)));
-  const record = JSON.parse(fs.readFileSync(helper.instance.statusFile, 'utf8'));
-  assert.equal(record.keptBoth, 1); assert.ok(record.keptBothAt > 0);
-  assert.ok(!/note\.md/.test(JSON.stringify(record)));
-  // Obsidian reads that coarse status and says so one time, across restarts.
-  const stored = {}, { instance, notices } = load({ home: f.dir, vault: f.vault });
-  instance.app.loadLocalStorage = key => stored[key]; instance.app.saveLocalStorage = (key, value) => { stored[key] = value; };
-  instance.noteKeptBoth(record.keptBoth, record.keptBothAt); instance.noteKeptBoth(record.keptBoth, record.keptBothAt);
-  assert.deepEqual(notices.filter(text => /Kept both/.test(text)), ['Kept both versions in 1 file. Nothing was lost.']);
-  const restarted = load({ home: f.dir, vault: f.vault });
-  restarted.instance.app.loadLocalStorage = key => stored[key]; restarted.instance.app.saveLocalStorage = () => {};
-  restarted.instance.noteKeptBoth(record.keptBoth, record.keptBothAt);
-  assert.equal(restarted.notices.filter(text => /Kept both/.test(text)).length, 0);
-  // Review loads the list the helper wrote, and dismissing clears the count for everyone.
-  assert.equal(await instance.runAction('kept-both', { automatic: true }), true, instance.feedback);
-  assert.equal(instance.keptBoth.length, 1);
-  assert.equal(await instance.runAction('settle-kept-both', { choice: 'both', automatic: true }), true, instance.feedback);
-  assert.equal(JSON.parse(fs.readFileSync(instance.statusFile, 'utf8')).keptBoth, 0);
+  for (let n = 0; n < 2; n++) {
+    const { instance } = load({ home: f.dir, vault: f.vault });
+    assert.equal(await instance.runAction('sync', { automatic: true }), false);
+    const record = JSON.parse(fs.readFileSync(instance.statusFile, 'utf8'));
+    assert.equal(record.attention, 'conflicts'); assert.equal(record.count, 1);
+    assert.ok(!/note\.md/.test(JSON.stringify(record)));
+    assert.equal(f.git(f.remote, 'show', 'main:note.md'), 'server');
+  }
+});
+
+test('batch checks every file and copy destination before any resolution', async t => {
+  const f = fixture(t), peer = makePeer(f);
+  for (const name of ['note.md','two.md','three.md']) {
+    fs.writeFileSync(path.join(peer, name), 'server\n');
+    fs.writeFileSync(path.join(f.vault, name), 'computer\n');
+  }
+  f.git(peer, 'add', '.'); f.git(peer, 'commit', '-m', 'Server'); f.git(peer, 'push');
+  const { instance } = load({ home: f.dir, vault: f.vault });
+  assert.equal(await instance.syncVault(), false);
+  const review = async () => {
+    assert.equal(await instance.runAction('review'), true);
+    return instance.review.map((e,i) => ({ ...e, choice: ['server','phone','both'][i] }));
+  };
+  let items = await review();
+  fs.writeFileSync(path.join(f.vault, items[2].copyPath), 'occupied');
+  assert.equal(await instance.runAction('resolve-batch', { items }), false);
+  assert.equal(f.git(f.vault, 'diff', '--name-only', '--diff-filter=U').split('\n').length, 3);
+  items = await review();
+  assert.match(items[2].copyPath, /Server 2/);
+  fs.appendFileSync(path.join(f.vault, items[1].path), 'newer');
+  assert.equal(await instance.runAction('resolve-batch', { items }), false);
+  assert.equal(fs.readFileSync(path.join(f.vault, 'note.md'), 'utf8'), 'computer\n');
+  items = await review();
+  assert.equal(await instance.runAction('resolve-batch', { items }), true, instance.feedback);
+  assert.equal(await instance.syncVault(), true, instance.feedback);
+  assert.equal(f.git(f.remote, 'show', 'main:note.md'), 'server');
+  assert.equal(f.git(f.remote, 'show', 'main:' + items[2].copyPath), 'server');
+  assert.equal(f.git(f.remote, 'show', 'main:' + items[2].path), 'computer');
 });
 
 test('protected merge shows the exact final note and requires every passage choice', async () => {
@@ -1254,4 +1277,48 @@ test('diverged histories automatically merge when local wording contains all ser
   assert.equal(fs.readFileSync(path.join(f.vault, 'note.md'), 'utf8'), current);
   assert.equal(f.git(f.remote, 'show', 'main:note.md'), current.trim());
   assert.equal(f.git(f.vault, 'ls-files', '-u'), '');
+});
+
+test('manual batch finishes locally, including after a partial resolution', async t => {
+  const f = fixture(t), peer = makePeer(f);
+  for (const file of ['a.md', 'b.md']) {
+    fs.writeFileSync(path.join(peer, file), 'server\n');
+    fs.writeFileSync(path.join(f.vault, file), 'local\n');
+  }
+  f.git(peer, 'add', '.'); f.git(peer, 'commit', '-m', 'Server'); f.git(peer, 'push');
+  const { instance } = load({ home: f.dir, vault: f.vault });
+  assert.equal(await instance.runAction('merge'), false);
+  await instance.runAction('review');
+  assert.equal(instance.reviewLocalOnly, true);
+  assert.equal(await instance.runAction('resolve', { ...instance.review[0], choice: 'phone' }), true);
+  const resumed = load({ home: f.dir, vault: f.vault }).instance;
+  assert.equal(await resumed.runAction('sync', { automatic: true }), false);
+  assert.equal(await resumed.runAction('review'), true);
+  assert.equal(resumed.review.length, 1);
+  assert.equal(await resumed.runAction('resolve-batch', { items: [{ ...resumed.review[0], choice: 'server' }] }), true);
+  assert.equal(await resumed.runAction('finish'), true, resumed.feedback);
+  assert.equal(f.git(f.remote, 'show', 'main:a.md'), 'server');
+  assert.equal(f.git(f.vault, 'show', 'HEAD:a.md'), 'local');
+});
+
+test('numbered review keeps independent edits and allows an edited preview for multiple choices', async t => {
+  const f = fixture(t), peer = makePeer(f);
+  fs.writeFileSync(path.join(peer, 'note.md'), 'a\nold\nb\nolder\nend');
+  f.git(peer, 'commit', '-am', 'Base'); f.git(peer, 'push'); f.git(f.vault, 'pull');
+  fs.writeFileSync(path.join(peer, 'note.md'), 'a\nremote\nb\nserver\nend');
+  f.git(peer, 'commit', '-am', 'Server'); f.git(peer, 'push');
+  fs.writeFileSync(path.join(f.vault, 'note.md'), 'intro\na\nlocal\nb\nphone\nend');
+  const { instance, api } = load({ home: f.dir, vault: f.vault });
+  assert.equal(await instance.syncVault(), false);
+  assert.equal(await instance.runAction('review'), true);
+  const entry = instance.review[0], clashes = entry.merge.blocks.filter(b => b.conflict);
+  assert.deepEqual(Array.from(clashes, b => b.lines.local), [3, 5]);
+  assert.deepEqual(Array.from(clashes, b => b.lines.server), [2, 4]);
+  const choices = { [clashes[0].id]: 'local', [clashes[1].id]: 'server' };
+  const preview = api.renderMerge(entry.merge, choices);
+  assert.equal(preview, 'intro\na\nlocal\nb\nserver\nend');
+  const content = preview + '\nreviewed';
+  assert.equal(await instance.runAction('resolve-batch', { items: [{ ...entry, choice: 'merged', choices, content }] }), true, instance.feedback);
+  assert.equal(await instance.syncVault(), true, instance.feedback);
+  assert.equal(f.git(f.remote, 'show', 'main:note.md'), content);
 });

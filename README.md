@@ -97,24 +97,15 @@ on both devices combine automatically when they touch different lines, when one
 ticks a task and the other rewords it, when both add lines at the same place,
 and for Obsidian settings (key by key, newer value on a clash).
 
-When both devices truly clash, a sync keeps both versions and carries on
-(rule C). The same line reworded on each device leaves both lines in the note,
-the other device’s first. A note deleted on one device and edited on the other
-keeps the edit. An attachment changed on both keeps this computer’s file and
-saves the other beside it as `name (other device).ext`. One notice says **Kept
-both versions in N files**. **Review**, there and under **Your vault**, lists
-each file with one sentence on what happened and three choices: keep both, use
-this computer’s only, or use the other device’s only. A file edited since it
-was combined is left alone, and whatever a choice replaces is backed up first.
+When changes clash, sync pauses before uploading. **Resolve conflicts**
+shows the file paths, earlier wording, and numbered changes from both sides.
+Choose a whole original, **Merge into one** to pick individual passages and
+edit the preview, or **Keep two files** to save the server original beside
+the local file. Selecting both wordings puts the server wording first.
 
-**Your choice is needed** now appears only when a file was renamed two
-different ways, or when you start **Merge** yourself from the Git tools.
-One card names the note, says what happened, and shows the text before, on this
-computer and on the other device with the changed words marked. Choose **Keep
-this computer’s**, **Keep other device’s** or **Keep both**; the last choice
-saves and uploads by itself. **Write the result myself** opens an editor, and
-**Decide later** changes nothing. The note never shows conflict markers. When
-an automatic sync pauses, one notice offers **Choose now**.
+Review the summary and select **Apply choices and sync** to finish. **Later**
+leaves the files alone and retains the draft in memory. A manual local merge
+stays local. Older **Kept both versions** records remain available for review.
 
 **Check this before it is saved** appears when a note goes back to an older
 version, loses most of its text, a received file is deleted, or many files are
